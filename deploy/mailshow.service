@@ -1,0 +1,19 @@
+[Unit]
+Description=Mailshow domain mail server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mailshow
+Group=mailshow
+WorkingDirectory=/var/lib/mailshow
+ExecStart=/usr/local/bin/mailshow -config /etc/mailshow/config.yaml
+Restart=on-failure
+RestartSec=3
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

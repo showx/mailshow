@@ -1,0 +1,11 @@
+services:
+  mailshow:
+    build: .
+    ports:
+      - "8080:8080"
+      - "25:25"
+      - "587:587"
+    volumes:
+      - ./data:/var/lib/mailshow
+      - ./config.yaml:/etc/mailshow/config.yaml:ro
+    restart: unless-stopped

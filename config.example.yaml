@@ -1,0 +1,39 @@
+# 复制本文件为 config.yaml 后再启动。
+# 相对路径相对于这个配置文件所在的目录。
+
+http_listen: "127.0.0.1:8080"
+# 开发机没有 25 端口权限时用 2525。Linux 正式环境改成 ":25"。
+smtp_listen: "127.0.0.1:2525"
+# 正式环境给邮件客户端使用，改成 ":587"。
+submission_listen: "127.0.0.1:1587"
+# EHLO、Message-ID 和 DNS 里的邮件主机名。
+hostname: "mail.example.com"
+data_dir: "./data"
+web_dir: "./web/dist"
+# 留空会生成 data/jwt.secret。正式环境建议写成一长串随机字符。
+jwt_secret: ""
+max_message_bytes: 26214400
+# 没有证书时网页发信不经过 SMTP，这个开关只影响 587 端口。
+# 公网开放 587 时请改成 false，并填写下面的证书。
+allow_insecure_auth: true
+tls_cert: ""
+tls_key: ""
+
+admin_email: "admin@example.com"
+# 留空则首次启动时在日志里打印一次随机密码。
+admin_password: ""
+admin_name: "管理员"
+
+# 服务器不能主动连接外网 25 端口时，改成服务商提供的 SMTP 中继。
+relay_host: ""
+relay_port: 587
+relay_user: ""
+relay_password: ""
+relay_tls: true
+# 端口 465 这类“一连接就是 TLS”的中继才打开下面这一项。
+relay_implicit_tls: false
+
+dkim_selector: mail
+dkim_keys: {}
+# dkim_keys:
+#   example.com: "./secrets/example.com.pem"

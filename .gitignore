@@ -1,0 +1,14 @@
+/bin/
+/data/
+/config.yaml
+*.db
+*.db-wal
+*.db-shm
+
+web/node_modules/
+web/dist/
+
+.DS_Store
+*.exe
+*.pem
+secrets/
