@@ -30,6 +30,24 @@ export function splitAddresses(value) {
     .filter(Boolean)
 }
 
+export function replySender(primary, senders, message) {
+  const available = new Map(senders.map(email => [email.toLowerCase(), email]))
+  for (const address of splitAddresses([message.to_addrs, message.cc_addrs].join(','))) {
+    const sender = available.get(address.toLowerCase())
+    if (sender && sender !== primary) return sender
+  }
+  return primary
+}
+
+export function replyHeaders(message) {
+  const parent = (message.message_id || '').trim()
+  const ancestors = (message.references || message.in_reply_to || '').trim()
+  return {
+    in_reply_to: parent,
+    references: [ancestors, parent].filter(Boolean).join(' '),
+  }
+}
+
 export function quotaText(used, quota) {
   if (!quota) return fmtSize(used) + ' / 不限制'
   return fmtSize(used) + ' / ' + fmtSize(quota)

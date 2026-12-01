@@ -15,6 +15,7 @@ import (
 )
 
 type addressBody struct {
+	FromAddr    string         `json:"from_addr"`
 	To          []string       `json:"to"`
 	Cc          []string       `json:"cc"`
 	Bcc         []string       `json:"bcc"`
@@ -41,7 +42,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, _ *store.Mailbox,
 		s.fail(w, err)
 		return
 	}
-	key := clientIP(r) + "|" + strings.ToLower(strings.TrimSpace(req.Email))
+	key := clientIP(r, s.cfg.TrustLoopbackProxy) + "|" + strings.ToLower(strings.TrimSpace(req.Email))
 	if !s.limiter.allow(key) {
 		writeErr(w, http.StatusTooManyRequests, "尝试次数过多，请稍后再试")
 		return
@@ -363,17 +364,14 @@ func (s *Server) send(w http.ResponseWriter, r *http.Request, u *store.Mailbox, 
 		s.fail(w, err)
 		return
 	}
-	if err := s.deliverMail(u, req); err != nil {
+	if err := s.deliverMail(u, delegatedActor(r), req); err != nil {
 		s.fail(w, err)
 		return
-	}
-	if req.DraftID > 0 {
-		_ = s.store.DiscardDraft(u.ID, req.DraftID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (s *Server) sendDraft(w http.ResponseWriter, _ *http.Request, u *store.Mailbox, p map[string]string) {
+func (s *Server) sendDraft(w http.ResponseWriter, r *http.Request, u *store.Mailbox, p map[string]string) {
 	id, err := paramID(p, "id")
 	if err != nil {
 		s.fail(w, err)
@@ -394,18 +392,21 @@ func (s *Server) sendDraft(w http.ResponseWriter, _ *http.Request, u *store.Mail
 		return
 	}
 	req := addressBody{
+		FromAddr:    msg.FromAddr,
+		DraftID:     id,
 		To:          splitAddrs(msg.ToAddrs),
 		Cc:          splitAddrs(msg.CcAddrs),
 		Bcc:         splitAddrs(msg.BccAddrs),
 		Subject:     msg.Subject,
 		Text:        msg.BodyText,
+		InReplyTo:   msg.InReplyTo,
+		References:  msg.References,
 		Attachments: filesToIncoming(files),
 	}
-	if err := s.deliverMail(u, req); err != nil {
+	if err := s.deliverMail(u, delegatedActor(r), req); err != nil {
 		s.fail(w, err)
 		return
 	}
-	_ = s.store.DiscardDraft(u.ID, id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -439,15 +440,21 @@ func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request, u *store.Mail
 		return
 	}
 	rawFiles, _ := json.Marshal(encoded)
+	from, err := s.deliver.SenderAddress(u, req.FromAddr)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
 	newID, err := s.store.SaveDraft(u.ID, id, store.NewMessage{
-		FromAddr:   u.Email,
+		FromAddr:   from,
 		FromName:   u.DisplayName,
 		ToAddrs:    mailutil.Join(to),
 		CcAddrs:    mailutil.Join(cc),
 		BccAddrs:   mailutil.Join(bcc),
 		Subject:    oneSubject(req.Subject),
 		Text:       req.Text,
-		Size:       int64(len(req.Text)),
+		InReplyTo:  oneSubject(req.InReplyTo),
+		References: oneSubject(req.References),
 		DraftFiles: string(rawFiles),
 	})
 	if err != nil {
@@ -457,7 +464,7 @@ func (s *Server) saveDraft(w http.ResponseWriter, r *http.Request, u *store.Mail
 	writeJSON(w, http.StatusOK, map[string]any{"id": newID})
 }
 
-func (s *Server) deliverMail(u *store.Mailbox, req addressBody) error {
+func (s *Server) deliverMail(u, actor *store.Mailbox, req addressBody) error {
 	if len(req.Text) > 1_000_000 || len(req.Subject) > 998 {
 		return errString("邮件内容过长")
 	}
@@ -469,9 +476,13 @@ func (s *Server) deliverMail(u *store.Mailbox, req addressBody) error {
 	if err != nil {
 		return err
 	}
+	from, err := s.deliver.SenderAddress(u, req.FromAddr)
+	if err != nil {
+		return err
+	}
 	raw, err := mailutil.Build(s.cfg.Hostname, mailutil.Compose{
 		FromName:   u.DisplayName,
-		FromAddr:   u.Email,
+		FromAddr:   from,
 		To:         to,
 		Cc:         cc,
 		Bcc:        bcc,
@@ -490,7 +501,9 @@ func (s *Server) deliverMail(u *store.Mailbox, req addressBody) error {
 	}
 	return s.deliver.Accept(deliver.Input{
 		Submission: true,
+		Actor:      actor,
 		User:       u,
+		DraftID:    req.DraftID,
 		MailFrom:   u.Email,
 		Recipients: rcpts,
 		Raw:        raw,

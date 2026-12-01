@@ -40,6 +40,7 @@ type Parsed struct {
 	Subject     string
 	MessageID   string
 	InReplyTo   string
+	References  string
 	Text        string
 	HTML        string
 	Attachments []Attachment
@@ -87,9 +88,10 @@ func Parse(raw []byte) Parsed {
 		return out
 	}
 	parsed := Parsed{
-		Subject:   oneLine(decode(msg.Header.Get("Subject"))),
-		MessageID: oneLine(msg.Header.Get("Message-Id")),
-		InReplyTo: oneLine(msg.Header.Get("In-Reply-To")),
+		Subject:    oneLine(decode(msg.Header.Get("Subject"))),
+		MessageID:  oneLine(msg.Header.Get("Message-Id")),
+		InReplyTo:  oneLine(msg.Header.Get("In-Reply-To")),
+		References: oneLine(msg.Header.Get("References")),
 	}
 	if froms, err := mail.ParseAddressList(msg.Header.Get("From")); err == nil && len(froms) > 0 {
 		if email, err := CanonicalEmail(froms[0].Address); err == nil {
@@ -279,7 +281,18 @@ func Build(hostname string, m Compose) ([]byte, error) {
 		if refs == "" {
 			refs = reply
 		}
-		fmt.Fprintf(&b, "References: %s\r\n", refs)
+		b.WriteString("References:")
+		lineLen := len("References:")
+		for _, id := range strings.Fields(refs) {
+			if lineLen+1+len(id) > 78 {
+				b.WriteString("\r\n")
+				lineLen = 0
+			}
+			b.WriteByte(' ')
+			b.WriteString(id)
+			lineLen += 1 + len(id)
+		}
+		b.WriteString("\r\n")
 	}
 	fmt.Fprintf(&b, "MIME-Version: 1.0\r\n")
 	files := cleanFiles(m.Files)

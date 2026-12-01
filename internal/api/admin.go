@@ -229,6 +229,44 @@ func (s *Server) deleteMailbox(w http.ResponseWriter, _ *http.Request, _ *store.
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) mailboxAccess(w http.ResponseWriter, _ *http.Request, _ *store.Mailbox, p map[string]string) {
+	id, err := paramID(p, "id")
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	ids, err := s.store.ListDelegatedMailboxIDs(id)
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mailbox_ids": ids})
+}
+
+func (s *Server) setMailboxAccess(w http.ResponseWriter, r *http.Request, _ *store.Mailbox, p map[string]string) {
+	id, err := paramID(p, "id")
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	var req struct {
+		MailboxIDs []int64 `json:"mailbox_ids"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if req.MailboxIDs == nil {
+		writeErr(w, http.StatusBadRequest, "请提供授权邮箱列表")
+		return
+	}
+	if err := s.store.ReplaceDelegatedMailboxes(id, req.MailboxIDs); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) listAliases(w http.ResponseWriter, _ *http.Request, _ *store.Mailbox, _ map[string]string) {
 	items, err := s.store.ListAliases()
 	if err != nil {
@@ -243,17 +281,42 @@ func (s *Server) createAlias(w http.ResponseWriter, r *http.Request, _ *store.Ma
 		DomainID     int64    `json:"domain_id"`
 		Source       string   `json:"source"`
 		Destinations []string `json:"destinations"`
+		SendAs       bool     `json:"send_as"`
 	}
 	if err := readJSON(w, r, &req); err != nil {
 		s.fail(w, err)
 		return
 	}
-	item, err := s.store.CreateAlias(req.DomainID, req.Source, req.Destinations)
+	item, err := s.store.CreateAliasWithSendAs(req.DomainID, req.Source, req.Destinations, req.SendAs)
 	if err != nil {
 		s.fail(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) patchAlias(w http.ResponseWriter, r *http.Request, _ *store.Mailbox, p map[string]string) {
+	id, err := paramID(p, "id")
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	var req struct {
+		SendAs *bool `json:"send_as"`
+	}
+	if err := readJSON(w, r, &req); err != nil {
+		s.fail(w, err)
+		return
+	}
+	if req.SendAs == nil {
+		writeErr(w, http.StatusBadRequest, "缺少 send_as")
+		return
+	}
+	if err := s.store.SetAliasSendAs(id, *req.SendAs); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) deleteAlias(w http.ResponseWriter, _ *http.Request, _ *store.Mailbox, p map[string]string) {

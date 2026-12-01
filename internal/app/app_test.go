@@ -292,7 +292,7 @@ func apiStatus(t *testing.T, base, method, path, token string, body any) int {
 	return status
 }
 
-func doAPI(t *testing.T, base, method, path, token string, body any) (int, []byte) {
+func doAPI(t *testing.T, base, method, path, token string, body any, mailboxID ...int64) (int, []byte) {
 	t.Helper()
 	var reader io.Reader
 	if body != nil {
@@ -311,6 +311,9 @@ func doAPI(t *testing.T, base, method, path, token string, body any) (int, []byt
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if len(mailboxID) > 0 {
+		req.Header.Set("X-Mailbox-ID", strconv.FormatInt(mailboxID[0], 10))
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {

@@ -1,9 +1,34 @@
 package mailutil
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
+
+func TestBuildReplyWithLongReferences(t *testing.T) {
+	var ids []string
+	for i := 0; i < 70; i++ {
+		ids = append(ids, fmt.Sprintf("<message-%d@example.com>", i))
+	}
+	refs := strings.Join(ids, " ")
+	raw, err := Build("mail.example.com", Compose{
+		FromAddr: "sender@example.com", To: []string{"user@example.com"},
+		InReplyTo: ids[len(ids)-1], References: refs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers, _, _ := strings.Cut(string(raw), "\r\n\r\n")
+	for _, line := range strings.Split(headers, "\r\n") {
+		if len(line) > 998 {
+			t.Fatalf("overlong header (%d bytes)", len(line))
+		}
+	}
+	if got := Parse(raw).References; got != refs {
+		t.Fatalf("reference chain changed: %q", got)
+	}
+}
 
 func TestBuildAndParseRoundTrip(t *testing.T) {
 	raw, err := Build("mail.example.com", Compose{

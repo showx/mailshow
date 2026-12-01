@@ -1,11 +1,13 @@
 package store
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +26,7 @@ var (
 	ErrConflict  = errors.New("已经存在")
 	ErrAuth      = errors.New("邮箱或密码错误")
 	ErrLastAdmin = errors.New("至少保留一个启用的管理员")
+	ErrOverQuota = errors.New("邮箱容量已满")
 )
 
 var dummyHash string
@@ -37,6 +40,7 @@ func init() {
 }
 
 type Store struct {
+	*DeliveryQueries
 	db      *sql.DB
 	dataDir string
 }
@@ -69,6 +73,7 @@ type Alias struct {
 	Domain       string    `json:"domain"`
 	Source       string    `json:"source"`
 	Destinations []string  `json:"destinations"`
+	SendAs       bool      `json:"send_as"`
 	CreatedAt    time.Time `json:"created_at"`
 }
 
@@ -89,6 +94,7 @@ type Message struct {
 	RawPath     string                `json:"-"`
 	MessageID   string                `json:"message_id,omitempty"`
 	InReplyTo   string                `json:"in_reply_to,omitempty"`
+	References  string                `json:"references,omitempty"`
 	IsRead      bool                  `json:"is_read"`
 	IsStarred   bool                  `json:"is_starred"`
 	Size        int64                 `json:"size"`
@@ -140,6 +146,7 @@ type NewMessage struct {
 	RawPath     string
 	MessageID   string
 	InReplyTo   string
+	References  string
 	Read        bool
 	Size        int64
 	Truncated   bool
@@ -182,7 +189,7 @@ func Open(dataDir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	dsn := "file:" + filepath.ToSlash(abs) + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	dsn := "file:" + filepath.ToSlash(abs) + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -194,8 +201,12 @@ func Open(dataDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	st := &Store{db: db, dataDir: dataDir}
+	st := &Store{db: db, dataDir: dataDir, DeliveryQueries: &DeliveryQueries{db: db}}
 	if err := st.migrate(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := st.releaseSentFiles(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -204,26 +215,36 @@ func Open(dataDir string) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+func (s *Store) Ready(ctx context.Context) error {
+	var version int
+	return s.db.QueryRowContext(ctx, "SELECT version FROM schema_version LIMIT 1").Scan(&version)
+}
+
 func (s *Store) migrate() error {
-	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)`); err != nil {
 		return err
 	}
 	var version int
-	err := s.db.QueryRow(`SELECT version FROM schema_version LIMIT 1`).Scan(&version)
+	err = tx.QueryRow(`SELECT version FROM schema_version LIMIT 1`).Scan(&version)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if version == 0 {
-		if _, err := s.db.Exec(schemaSQL); err != nil {
+		if _, err := tx.Exec(schemaSQL); err != nil {
 			return err
 		}
 		version = 3
 	}
 	if version == 1 {
-		if _, err := s.db.Exec(`ALTER TABLE messages ADD COLUMN draft_files TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := tx.Exec(`ALTER TABLE messages ADD COLUMN draft_files TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
-		if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS blocks (
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS blocks (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			mailbox_id INTEGER NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
 			address TEXT NOT NULL,
@@ -235,10 +256,10 @@ func (s *Store) migrate() error {
 		version = 2
 	}
 	if version == 2 {
-		if _, err := s.db.Exec(`ALTER TABLE messages ADD COLUMN auth_summary TEXT NOT NULL DEFAULT ''`); err != nil {
+		if _, err := tx.Exec(`ALTER TABLE messages ADD COLUMN auth_summary TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
-		if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS preferences (
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS preferences (
 			mailbox_id INTEGER PRIMARY KEY REFERENCES mailboxes(id) ON DELETE CASCADE,
 			signature TEXT NOT NULL DEFAULT '',
 			rules TEXT NOT NULL DEFAULT '[]'
@@ -247,29 +268,61 @@ func (s *Store) migrate() error {
 		}
 		version = 3
 	}
-	if version >= 3 {
-		res, err := s.db.Exec(`UPDATE schema_version SET version=?`, version)
+	if version == 3 {
+		if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_queue_raw ON queue(raw_path, status);
+			CREATE INDEX IF NOT EXISTS idx_queue_sender_time ON queue(mail_from, created_at)`); err != nil {
+			return err
+		}
+		version = 4
+	}
+	if version == 4 {
+		if _, err := tx.Exec(delegationSchema); err != nil {
+			return err
+		}
+		version = 5
+	}
+	if version == 5 {
+		if _, err := tx.Exec(`ALTER TABLE messages ADD COLUMN thread_refs TEXT NOT NULL DEFAULT '';
+			UPDATE messages SET size=length(CAST(body_text AS BLOB)) + length(CAST(draft_files AS BLOB))
+			WHERE raw_path='' AND draft_files NOT IN ('', '[]', 'null')`); err != nil {
+			return err
+		}
+		version = 6
+	}
+	if version >= 6 {
+		res, err := tx.Exec(`UPDATE schema_version SET version=?`, version)
 		if err != nil {
 			return err
 		}
 		n, _ := res.RowsAffected()
 		if n == 0 {
-			_, err = s.db.Exec(`INSERT INTO schema_version(version) VALUES (?)`, version)
+			_, err = tx.Exec(`INSERT INTO schema_version(version) VALUES (?)`, version)
 		}
-		return err
+		if err != nil {
+			return err
+		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 func (s *Store) BootstrapAdmin(email, password, name string) (created bool, generated string, err error) {
-	email, err = mailutil.CanonicalEmail(email)
+	local, domain, err := mailutil.Split(email)
 	if err != nil {
 		return false, "", err
 	}
-	if _, err := s.GetMailboxByEmail(email); err == nil {
-		return false, "", nil
-	} else if !errors.Is(err, ErrNotFound) {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return false, "", err
+	}
+	defer tx.Rollback()
+	// Bootstrap applies only to an empty installation, even if the configured
+	// address has since changed or the original administrator was removed.
+	var populated bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM mailboxes)`).Scan(&populated); err != nil {
+		return false, "", err
+	}
+	if populated {
+		return false, "", nil
 	}
 	if password == "" {
 		password, err = randomPassword(16)
@@ -278,13 +331,10 @@ func (s *Store) BootstrapAdmin(email, password, name string) (created bool, gene
 		}
 		generated = password
 	}
-	local, domain, err := mailutil.Split(email)
-	if err != nil {
-		return false, "", err
-	}
-	d, err := s.GetDomainByName(domain)
+	q := &DeliveryQueries{db: tx}
+	d, err := q.GetDomainByName(domain)
 	if errors.Is(err, ErrNotFound) {
-		d, err = s.CreateDomain(domain)
+		d, err = q.CreateDomain(domain)
 	}
 	if err != nil {
 		return false, "", err
@@ -292,14 +342,40 @@ func (s *Store) BootstrapAdmin(email, password, name string) (created bool, gene
 	if strings.TrimSpace(name) == "" {
 		name = "管理员"
 	}
-	_, err = s.CreateMailbox(d.ID, local, name, password, true, 0)
-	if err != nil {
+	if _, err := q.CreateMailbox(d.ID, local, name, password, true, 0); err != nil {
+		return false, "", err
+	}
+	if generated != "" {
+		// Save before committing the account so a failed write can be retried.
+		if err := s.writeInitialPassword(generated); err != nil {
+			return false, "", err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return false, "", err
 	}
 	return true, generated, nil
 }
 
-func (s *Store) CreateDomain(name string) (*Domain, error) {
+const InitialPasswordFile = "initial-admin-password"
+
+func (s *Store) writeInitialPassword(password string) error {
+	tmp, err := os.CreateTemp(s.dataDir, ".initial-password-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.WriteString(password + "\n"); err == nil {
+		err = tmp.Sync()
+	}
+	err = errors.Join(err, tmp.Close())
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), filepath.Join(s.dataDir, InitialPasswordFile))
+}
+
+func (s *DeliveryQueries) CreateDomain(name string) (*Domain, error) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if !mailutil.ValidDomain(name) {
 		return nil, fmt.Errorf("域名格式不正确")
@@ -338,7 +414,7 @@ func (s *Store) ListDomains() ([]Domain, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) GetDomain(id int64) (*Domain, error) {
+func (s *DeliveryQueries) GetDomain(id int64) (*Domain, error) {
 	row := s.db.QueryRow(`SELECT id, name, active, created_at FROM domains WHERE id=?`, id)
 	d, err := scanDomain(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -350,7 +426,7 @@ func (s *Store) GetDomain(id int64) (*Domain, error) {
 	return &d, nil
 }
 
-func (s *Store) GetDomainByName(name string) (*Domain, error) {
+func (s *DeliveryQueries) GetDomainByName(name string) (*Domain, error) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	row := s.db.QueryRow(`SELECT id, name, active, created_at FROM domains WHERE name=?`, name)
 	d, err := scanDomain(row)
@@ -400,7 +476,7 @@ func (s *Store) DeleteDomain(id int64) error {
 	return nil
 }
 
-func (s *Store) CreateMailbox(domainID int64, local, display, password string, admin bool, quota int64) (*Mailbox, error) {
+func (s *DeliveryQueries) CreateMailbox(domainID int64, local, display, password string, admin bool, quota int64) (*Mailbox, error) {
 	domain, err := s.GetDomain(domainID)
 	if err != nil {
 		return nil, err
@@ -554,6 +630,10 @@ func (s *Store) ListMailboxes() ([]Mailbox, error) {
 	if err != nil {
 		return nil, err
 	}
+	return readMailboxes(rows)
+}
+
+func readMailboxes(rows *sql.Rows) ([]Mailbox, error) {
 	defer rows.Close()
 	var out []Mailbox
 	for rows.Next() {
@@ -570,7 +650,7 @@ func (s *Store) ListMailboxes() ([]Mailbox, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) GetMailbox(id int64) (*Mailbox, error) {
+func (s *DeliveryQueries) GetMailbox(id int64) (*Mailbox, error) {
 	row := s.db.QueryRow(mailboxSelect+` WHERE m.id=?`, id)
 	mb, err := scanMailbox(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -582,7 +662,7 @@ func (s *Store) GetMailbox(id int64) (*Mailbox, error) {
 	return &mb, nil
 }
 
-func (s *Store) GetMailboxByEmail(email string) (*Mailbox, error) {
+func (s *DeliveryQueries) GetMailboxByEmail(email string) (*Mailbox, error) {
 	email, err := mailutil.CanonicalEmail(email)
 	if err != nil {
 		return nil, ErrNotFound
@@ -613,13 +693,17 @@ func (s *Store) Authenticate(email, password string) (*Mailbox, error) {
 	return mb, nil
 }
 
-func (s *Store) Usage(mailboxID int64) (int64, error) {
+func (s *DeliveryQueries) Usage(mailboxID int64) (int64, error) {
 	var n sql.NullInt64
 	err := s.db.QueryRow(`SELECT COALESCE(SUM(size), 0) FROM messages WHERE mailbox_id=?`, mailboxID).Scan(&n)
 	return n.Int64, err
 }
 
 func (s *Store) CreateAlias(domainID int64, source string, destinations []string) (*Alias, error) {
+	return s.CreateAliasWithSendAs(domainID, source, destinations, false)
+}
+
+func (s *Store) CreateAliasWithSendAs(domainID int64, source string, destinations []string, sendAs bool) (*Alias, error) {
 	domain, err := s.GetDomain(domainID)
 	if err != nil {
 		return nil, err
@@ -638,24 +722,40 @@ func (s *Store) CreateAlias(domainID int64, source string, destinations []string
 	if len(dests) > 20 {
 		return nil, fmt.Errorf("转发目标最多 20 个")
 	}
-	if _, err := s.FindAlias(domain.ID, source); err == nil {
-		return nil, ErrConflict
-	} else if !errors.Is(err, ErrNotFound) {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return nil, err
 	}
+	defer tx.Rollback()
 	now := formatTime(time.Now())
-	res, err := s.db.Exec(`INSERT INTO aliases(domain_id, source, destinations, created_at) VALUES (?,?,?,?)`,
+	res, err := tx.Exec(`INSERT INTO aliases(domain_id, source, destinations, created_at) VALUES (?,?,?,?)`,
 		domain.ID, source, strings.Join(dests, ","), now)
 	if err != nil {
 		return nil, wrapDB(err)
 	}
-	id, _ := res.LastInsertId()
-	return s.GetAlias(id)
+	id, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	if sendAs {
+		if err := setAliasSendAs(tx, id, true); err != nil {
+			return nil, err
+		}
+	}
+	q := DeliveryQueries{db: tx}
+	a, err := q.GetAlias(id)
+	if err != nil {
+		return nil, err
+	}
+	return a, tx.Commit()
 }
 
+const aliasSelect = `SELECT a.id, a.domain_id, d.name, a.source, a.destinations, a.created_at,
+	EXISTS(SELECT 1 FROM alias_senders x WHERE x.alias_id=a.id)
+	FROM aliases a JOIN domains d ON d.id=a.domain_id`
+
 func (s *Store) ListAliases() ([]Alias, error) {
-	rows, err := s.db.Query(`SELECT a.id, a.domain_id, d.name, a.source, a.destinations, a.created_at
-		FROM aliases a JOIN domains d ON d.id=a.domain_id ORDER BY d.name, a.source`)
+	rows, err := s.db.Query(aliasSelect + ` ORDER BY d.name, a.source`)
 	if err != nil {
 		return nil, err
 	}
@@ -674,9 +774,8 @@ func (s *Store) ListAliases() ([]Alias, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) GetAlias(id int64) (*Alias, error) {
-	row := s.db.QueryRow(`SELECT a.id, a.domain_id, d.name, a.source, a.destinations, a.created_at
-		FROM aliases a JOIN domains d ON d.id=a.domain_id WHERE a.id=?`, id)
+func (s *DeliveryQueries) GetAlias(id int64) (*Alias, error) {
+	row := s.db.QueryRow(aliasSelect+` WHERE a.id=?`, id)
 	a, err := scanAlias(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -687,9 +786,8 @@ func (s *Store) GetAlias(id int64) (*Alias, error) {
 	return &a, nil
 }
 
-func (s *Store) FindAlias(domainID int64, source string) (*Alias, error) {
-	row := s.db.QueryRow(`SELECT a.id, a.domain_id, d.name, a.source, a.destinations, a.created_at
-		FROM aliases a JOIN domains d ON d.id=a.domain_id WHERE a.domain_id=? AND a.source=?`, domainID, source)
+func (s *DeliveryQueries) FindAlias(domainID int64, source string) (*Alias, error) {
+	row := s.db.QueryRow(aliasSelect+` WHERE a.domain_id=? AND a.source=?`, domainID, source)
 	a, err := scanAlias(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -712,7 +810,7 @@ func (s *Store) DeleteAlias(id int64) error {
 	return nil
 }
 
-func (s *Store) AddMessage(m NewMessage) (int64, error) {
+func (s *DeliveryQueries) AddMessage(m NewMessage) (int64, error) {
 	if !ValidFolder(m.Folder) {
 		return 0, fmt.Errorf("文件夹不正确")
 	}
@@ -727,7 +825,10 @@ func (s *Store) AddMessage(m NewMessage) (int64, error) {
 		snippetSrc = mailutil.HTMLToText(m.HTML)
 	}
 	snippet := mailutil.Snippet(snippetSrc)
-	text, textCut := clipBytes(m.Text, 200_000)
+	text, textCut := m.Text, false
+	if m.Folder != "drafts" {
+		text, textCut = clipBytes(text, 200_000)
+	}
 	htmlBody := m.HTML
 	truncated := m.Truncated || textCut
 	if len(htmlBody) > 200_000 {
@@ -747,11 +848,11 @@ func (s *Store) AddMessage(m NewMessage) (int64, error) {
 	res, err := s.db.Exec(`INSERT INTO messages(
 		mailbox_id, folder, from_addr, from_name, to_addrs, cc_addrs, bcc_addrs,
 		subject, snippet, body_text, body_html, attachments, raw_path, message_id,
-		in_reply_to, is_read, is_starred, size, body_truncated, created_at, draft_files, auth_summary
-	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		in_reply_to, thread_refs, is_read, is_starred, size, body_truncated, created_at, draft_files, auth_summary
+	) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		m.MailboxID, m.Folder, m.FromAddr, m.FromName, m.ToAddrs, m.CcAddrs, m.BccAddrs,
 		m.Subject, snippet, text, htmlBody, string(att), m.RawPath, m.MessageID,
-		m.InReplyTo, bint(m.Read), bint(m.Starred), m.Size, bint(truncated), formatTime(m.CreatedAt), m.DraftFiles, m.AuthSummary)
+		m.InReplyTo, m.References, bint(m.Read), bint(m.Starred), m.Size, bint(truncated), formatTime(m.CreatedAt), m.DraftFiles, m.AuthSummary)
 	if err != nil {
 		return 0, err
 	}
@@ -762,25 +863,52 @@ func (s *Store) SaveDraft(mailboxID, id int64, m NewMessage) (int64, error) {
 	m.MailboxID = mailboxID
 	m.Folder = "drafts"
 	m.Read = true
-	if id == 0 {
-		return s.AddMessage(m)
+	m.Size = int64(len(m.Text))
+	if m.DraftFiles != "" && m.DraftFiles != "[]" && m.DraftFiles != "null" {
+		m.Size += int64(len(m.DraftFiles))
 	}
-	snippet := mailutil.Snippet(m.Text)
-	text, _ := clipBytes(m.Text, 200_000)
-	res, err := s.db.Exec(`UPDATE messages SET from_addr=?, from_name=?, to_addrs=?, cc_addrs=?, bcc_addrs=?, subject=?, snippet=?, body_text=?, size=?, created_at=?, draft_files=?
-		WHERE id=? AND mailbox_id=? AND folder='drafts'`,
-		m.FromAddr, m.FromName, m.ToAddrs, m.CcAddrs, m.BccAddrs, m.Subject, snippet, text, m.Size, formatTime(time.Now()), m.DraftFiles, id, mailboxID)
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return 0, ErrNotFound
+	defer tx.Rollback()
+	q := DeliveryQueries{db: tx}
+	var quota, previous int64
+	if err := tx.QueryRow(`SELECT quota_bytes FROM mailboxes WHERE id=?`, mailboxID).Scan(&quota); err != nil {
+		return 0, err
 	}
-	return id, nil
+	if id != 0 {
+		err := tx.QueryRow(`SELECT size FROM messages WHERE mailbox_id=? AND id=? AND folder='drafts'`, mailboxID, id).Scan(&previous)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, ErrNotFound
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	if growth := m.Size - previous; quota > 0 && growth > 0 {
+		used, err := q.Usage(mailboxID)
+		if err != nil {
+			return 0, err
+		}
+		if growth > quota-used {
+			return 0, ErrOverQuota
+		}
+	}
+	if id == 0 {
+		id, err = q.AddMessage(m)
+	} else {
+		_, err = tx.Exec(`UPDATE messages SET from_addr=?, from_name=?, to_addrs=?, cc_addrs=?, bcc_addrs=?, subject=?, snippet=?, body_text=?, size=?, created_at=?, draft_files=?, in_reply_to=?, thread_refs=?, body_truncated=0
+			WHERE id=? AND mailbox_id=? AND folder='drafts'`,
+			m.FromAddr, m.FromName, m.ToAddrs, m.CcAddrs, m.BccAddrs, m.Subject, mailutil.Snippet(m.Text), m.Text, m.Size, formatTime(time.Now()), m.DraftFiles, m.InReplyTo, m.References, id, mailboxID)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
 }
 
-func (s *Store) DiscardDraft(mailboxID, id int64) error {
+func (s *DeliveryQueries) DiscardDraft(mailboxID, id int64) error {
 	res, err := s.db.Exec(`DELETE FROM messages WHERE id=? AND mailbox_id=? AND folder='drafts'`, id, mailboxID)
 	if err != nil {
 		return err
@@ -972,7 +1100,7 @@ func (s *Store) FolderStats(mailboxID int64) (map[string]FolderCount, FolderCoun
 	return out, starred, err
 }
 
-func (s *Store) Enqueue(from, to, rawPath string) error {
+func (s *DeliveryQueries) Enqueue(from, to, rawPath string) error {
 	now := formatTime(time.Now())
 	_, err := s.db.Exec(`INSERT INTO queue(mail_from, rcpt_to, raw_path, status, attempts, last_error, next_try, created_at) VALUES (?,?,?,'pending',0,'',?,?)`,
 		from, to, rawPath, now, now)
@@ -984,60 +1112,48 @@ func (s *Store) ResetSending() error {
 	return err
 }
 
-func (s *Store) ClaimDue(limit int) ([]QueueItem, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-	tx, err := s.db.Begin()
+func (s *Store) ClaimDue(limit, perDomain int) ([]QueueItem, error) {
+	// Distribute slots across domains, counting deliveries already in flight.
+	rows, err := s.db.Query(`WITH active AS (
+		SELECT substr(rcpt_to, instr(rcpt_to, '@') + 1) AS domain, COUNT(*) AS n
+		FROM queue WHERE status='sending' GROUP BY domain
+	), ranked AS (
+		SELECT q.id, COALESCE(a.n, 0) + row_number() OVER (
+			PARTITION BY substr(q.rcpt_to, instr(q.rcpt_to, '@') + 1) ORDER BY q.id
+		) AS slot
+		FROM queue q LEFT JOIN active a ON a.domain = substr(q.rcpt_to, instr(q.rcpt_to, '@') + 1)
+		WHERE q.status='pending' AND q.next_try<=?
+	)
+	UPDATE queue SET status='sending' WHERE id IN (
+		SELECT id FROM ranked WHERE slot<=? ORDER BY slot, id LIMIT ?
+	) RETURNING id, mail_from, rcpt_to, raw_path, status, attempts, last_error, next_try, created_at`,
+		formatTime(time.Now()), perDomain, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT id, mail_from, rcpt_to, raw_path, status, attempts, last_error, next_try, created_at
-		FROM queue WHERE status='pending' AND next_try<=? ORDER BY id LIMIT ?`, formatTime(time.Now()), limit)
-	if err != nil {
-		return nil, err
-	}
+	defer rows.Close()
 	var items []QueueItem
 	for rows.Next() {
 		item, err := scanQueue(rows)
 		if err != nil {
-			rows.Close()
 			return nil, err
 		}
 		items = append(items, item)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	for i := range items {
-		res, err := tx.Exec(`UPDATE queue SET status='sending' WHERE id=? AND status='pending'`, items[i].ID)
-		if err != nil {
-			return nil, err
-		}
-		n, _ := res.RowsAffected()
-		if n == 0 {
-			items[i].ID = 0
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	out := items[:0]
-	for _, item := range items {
-		if item.ID != 0 {
-			out = append(out, item)
-		}
-	}
-	if out == nil {
-		out = []QueueItem{}
-	}
-	return out, nil
+	return items, rows.Err()
 }
 
 func (s *Store) MarkQueueSent(id int64) error {
-	_, err := s.db.Exec(`UPDATE queue SET status='sent', last_error='' WHERE id=?`, id)
+	var path string
+	err := s.db.QueryRow(`UPDATE queue SET status='sent', last_error='' WHERE id=? RETURNING raw_path`, id).Scan(&path)
+	if err != nil {
+		return err
+	}
+	return s.RemoveRawIfUnused(path)
+}
+
+func (s *Store) ReleaseDelivery(id int64) error {
+	_, err := s.db.Exec(`UPDATE queue SET status='pending' WHERE id=? AND status='sending'`, id)
 	return err
 }
 
@@ -1076,7 +1192,7 @@ func (s *Store) DeleteQueue(id int64) error {
 	return nil
 }
 
-func (s *Store) CountOutboundSince(from string, since time.Time) (int, error) {
+func (s *DeliveryQueries) CountOutboundSince(from string, since time.Time) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM queue WHERE mail_from=? AND created_at>=?`, from, formatTime(since)).Scan(&n)
 	return n, err
@@ -1124,7 +1240,7 @@ func (s *Store) DeleteBlock(mailboxID int64, address string) error {
 	return nil
 }
 
-func (s *Store) IsBlocked(mailboxID int64, address string) (bool, error) {
+func (s *DeliveryQueries) IsBlocked(mailboxID int64, address string) (bool, error) {
 	address, err := mailutil.CanonicalEmail(address)
 	if err != nil {
 		return false, nil
@@ -1220,7 +1336,7 @@ func (s *Store) Contacts(mailboxID int64) ([]Contact, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) GetPrefs(mailboxID int64) (Prefs, error) {
+func (s *DeliveryQueries) GetPrefs(mailboxID int64) (Prefs, error) {
 	var sig, raw string
 	err := s.db.QueryRow(`SELECT signature, rules FROM preferences WHERE mailbox_id=?`, mailboxID).Scan(&sig, &raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1344,7 +1460,13 @@ func (s *Store) WriteRaw(data []byte) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(full, data, 0600); err != nil {
+	file, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := file.Write(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		_ = os.Remove(full)
 		return "", err
 	}
 	return rel, nil
@@ -1358,19 +1480,54 @@ func (s *Store) ReadRaw(rel string) ([]byte, error) {
 	return os.ReadFile(full)
 }
 
-func (s *Store) RemoveRawIfUnused(rel string) {
+// releaseSentFiles also resumes cleanup interrupted after recording delivery.
+func (s *Store) releaseSentFiles() error {
+	var after string
+	for {
+		var path string
+		err := s.db.QueryRow(`SELECT raw_path FROM queue INDEXED BY idx_queue_raw WHERE status='sent' AND raw_path>?
+			ORDER BY raw_path LIMIT 1`, after).Scan(&path)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := s.RemoveRawIfUnused(path); err != nil {
+			slog.Warn("回收已投递邮件原文失败", "err", err)
+		}
+		after = path
+	}
+}
+
+func (s *Store) RemoveRawIfUnused(rel string) error {
 	if strings.TrimSpace(rel) == "" {
-		return
+		return nil
 	}
-	var messages, queued int
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE raw_path=?`, rel).Scan(&messages)
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM queue WHERE raw_path=?`, rel).Scan(&queued)
-	if messages+queued > 0 {
-		return
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
 	}
-	if full, err := s.safePath(rel); err == nil {
-		_ = os.Remove(full)
+	defer tx.Rollback()
+	// Acquire the write lock before checking references. Keep sent history for rate limiting.
+	if _, err = tx.Exec(`UPDATE queue SET raw_path='' WHERE status='sent' AND raw_path=?`, rel); err != nil {
+		return err
 	}
+	var inUse bool
+	if err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM messages WHERE raw_path=?) OR
+		EXISTS(SELECT 1 FROM queue WHERE raw_path=?)`, rel, rel).Scan(&inUse); err != nil {
+		return err
+	}
+	if !inUse {
+		full, err := s.safePath(rel)
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) safePath(rel string) (string, error) {
@@ -1413,10 +1570,10 @@ const mailboxSelect = `SELECT m.id, m.domain_id, d.name, m.local_part, m.email, 
 FROM mailboxes m JOIN domains d ON d.id=m.domain_id`
 
 const messageListSelect = `SELECT id, mailbox_id, folder, from_addr, from_name, to_addrs, cc_addrs, bcc_addrs,
-subject, snippet, '' , '' , attachments, raw_path, message_id, in_reply_to, is_read, is_starred, size, body_truncated, created_at, auth_summary FROM messages`
+subject, snippet, '' , '' , attachments, raw_path, message_id, in_reply_to, thread_refs, is_read, is_starred, size, body_truncated, created_at, auth_summary FROM messages`
 
 const messageDetailSelect = `SELECT id, mailbox_id, folder, from_addr, from_name, to_addrs, cc_addrs, bcc_addrs,
-subject, snippet, body_text, body_html, attachments, raw_path, message_id, in_reply_to, is_read, is_starred, size, body_truncated, created_at, auth_summary FROM messages`
+subject, snippet, body_text, body_html, attachments, raw_path, message_id, in_reply_to, thread_refs, is_read, is_starred, size, body_truncated, created_at, auth_summary FROM messages`
 
 const schemaSQL = `
 CREATE TABLE domains (
@@ -1528,7 +1685,7 @@ func scanMailbox(row rower) (Mailbox, error) {
 func scanAlias(row rower) (Alias, error) {
 	var a Alias
 	var dest, created string
-	err := row.Scan(&a.ID, &a.DomainID, &a.Domain, &a.Source, &dest, &created)
+	err := row.Scan(&a.ID, &a.DomainID, &a.Domain, &a.Source, &dest, &created, &a.SendAs)
 	if dest != "" {
 		a.Destinations = strings.Split(dest, ",")
 	} else {
@@ -1543,7 +1700,7 @@ func scanMessage(row rower) (Message, error) {
 	var read, star, truncated int
 	var att, created string
 	err := row.Scan(&m.ID, &m.MailboxID, &m.Folder, &m.FromAddr, &m.FromName, &m.ToAddrs, &m.CcAddrs, &m.BccAddrs,
-		&m.Subject, &m.Snippet, &m.BodyText, &m.BodyHTML, &att, &m.RawPath, &m.MessageID, &m.InReplyTo,
+		&m.Subject, &m.Snippet, &m.BodyText, &m.BodyHTML, &att, &m.RawPath, &m.MessageID, &m.InReplyTo, &m.References,
 		&read, &star, &m.Size, &truncated, &created, &m.AuthSummary)
 	if err != nil {
 		return Message{}, err

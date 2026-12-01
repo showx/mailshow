@@ -53,11 +53,8 @@ func Open(cfg *config.Config) (*App, error) {
 		return nil, err
 	}
 	if created && generated != "" {
-		fmt.Println("----------------------------------------")
-		fmt.Println("已创建管理员", cfg.AdminEmail)
-		fmt.Println("初始密码:", generated)
-		fmt.Println("请登录后立即修改。此密码只显示这一次。")
-		fmt.Println("----------------------------------------")
+		slog.Info("已创建管理员。请读取初始密码文件，登录修改密码后删除该文件", "email", cfg.AdminEmail,
+			"file", filepath.Join(cfg.DataDir, store.InitialPasswordFile))
 	} else if created {
 		slog.Info("已按配置创建管理员", "email", cfg.AdminEmail)
 	}
@@ -113,11 +110,17 @@ func Open(cfg *config.Config) (*App, error) {
 
 func (a *App) Run(ctx context.Context) error {
 	if err := a.Inbound.Listen(); err != nil {
-		return err
+		return fmt.Errorf("SMTP 收信端口监听失败: %w", err)
 	}
 	if err := a.Submission.Listen(); err != nil {
 		_ = a.Inbound.Close()
-		return err
+		return fmt.Errorf("SMTP 提交端口监听失败: %w", err)
+	}
+	webListener, err := net.Listen("tcp", a.Config.HTTPListen)
+	if err != nil {
+		_ = a.Submission.Close()
+		_ = a.Inbound.Close()
+		return fmt.Errorf("网页端口监听失败: %w", err)
 	}
 	a.httpServer = &http.Server{
 		Addr:              a.Config.HTTPListen,
@@ -127,25 +130,29 @@ func (a *App) Run(ctx context.Context) error {
 	errCh := make(chan error, 3)
 	go func() { errCh <- ignoreClosed(a.Inbound.Serve()) }()
 	go func() { errCh <- ignoreClosed(a.Submission.Serve()) }()
-	go func() { errCh <- ignoreClosed(a.httpServer.ListenAndServe()) }()
-	go a.Deliver.Run(ctx)
+	go func() { errCh <- ignoreClosed(a.httpServer.Serve(webListener)) }()
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		a.Deliver.Run(workerCtx)
+	}()
 	slog.Info("邮局已启动",
-		"http", a.Config.HTTPListen,
+		"http", webListener.Addr().String(),
 		"smtp", a.Inbound.AddrString(),
 		"submission", a.Submission.AddrString(),
 		"hostname", a.Config.Hostname,
 	)
+	var serveErr error
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return a.Shutdown(shutCtx)
-	case err := <-errCh:
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = a.Shutdown(shutCtx)
-		return err
+	case serveErr = <-errCh:
 	}
+	stopWorker()
+	<-workerDone
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return errors.Join(serveErr, a.Shutdown(shutCtx))
 }
 
 func (a *App) Shutdown(ctx context.Context) error {
@@ -177,14 +184,29 @@ func ensureSecret(cfg *config.Config) (string, error) {
 		return cfg.JWTSecret, nil
 	}
 	path := filepath.Join(cfg.DataDir, "jwt.secret")
-	if b, err := os.ReadFile(path); err == nil && len(b) >= 16 {
-		return string(b), nil
-	}
 	secret, err := randomHex(32)
 	if err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, []byte(secret), 0600); err != nil {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return "", err
+		}
+		if len(b) < 16 {
+			return "", fmt.Errorf("登录密钥文件 %s 内容不完整，请从备份恢复或移走后重新启动", path)
+		}
+		return string(b), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, err = f.WriteString(secret); err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		_ = os.Remove(path)
 		return "", err
 	}
 	return secret, nil

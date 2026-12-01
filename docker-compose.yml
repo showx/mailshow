@@ -1,11 +1,26 @@
 services:
   mailshow:
     build: .
+    read_only: true
+    tmpfs:
+      - /tmp
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
       - "25:25"
       - "587:587"
     volumes:
       - ./data:/var/lib/mailshow
-      - ./config.yaml:/etc/mailshow/config.yaml:ro
+      - type: bind
+        source: ./config.yaml
+        target: /etc/mailshow/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./secrets:/etc/mailshow/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl --noproxy '*' -fsS --max-time 3 http://$$(hostname):8080/api/health"]
+      interval: 10s
+      timeout: 4s
+      retries: 5
+      start_period: 5s
     restart: unless-stopped

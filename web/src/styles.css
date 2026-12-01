@@ -141,6 +141,9 @@ input[type="checkbox"] { width: 16px; height: 16px; padding: 0; box-shadow: none
   font-weight: 650;
 }
 .compose-btn:hover { background: var(--accent-dark); }
+.mailbox-picker { margin-bottom: 8px; min-width: 0; }
+.mailbox-picker label { margin: 0 0 5px; color: #cbd5e1; }
+.mailbox-picker select { width: 100%; }
 .folder {
   display: flex;
   justify-content: space-between;
@@ -264,6 +267,7 @@ input[type="checkbox"] { width: 16px; height: 16px; padding: 0; box-shadow: none
   padding: 20px 22px 22px;
 }
 .composer h3 { font-weight: 650; font-size: 18px; margin: 0; letter-spacing: -0.03em; }
+.composer fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
 .suggest { display: grid; margin-top: 6px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fff; }
 .suggest button { text-align: left; border: 0; border-bottom: 1px solid var(--line); background: transparent; padding: 8px 10px; }
 .suggest button:last-child { border-bottom: 0; }

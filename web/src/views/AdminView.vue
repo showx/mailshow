@@ -4,13 +4,17 @@ import { RouterLink, useRouter } from 'vue-router'
 import { api } from '../api'
 import { fmtFull, fmtSize } from '../format'
 import { logout, session } from '../session'
+import MailboxAccessPanel from './MailboxAccessPanel.vue'
 
 const router = useRouter()
 const tab = ref('overview')
 const overview = ref(null)
 const domains = ref([])
 const mailboxes = ref([])
+const managedBox = ref(null)
+const ownGrants = ref([])
 const aliases = ref([])
+const updatingAlias = ref(false)
 const queue = ref([])
 const dns = ref(null)
 const error = ref('')
@@ -31,21 +35,76 @@ const nav = [
 
 async function load() {
   error.value = ''
-  const [ov, domainData, boxData, aliasData, queueData] = await Promise.all([
+  const [ov, domainData, boxData, aliasData, queueData, access] = await Promise.all([
     api('/api/admin/overview'),
     api('/api/admin/domains'),
     api('/api/admin/mailboxes'),
     api('/api/admin/aliases'),
     api('/api/admin/queue'),
+    api('/api/admin/mailboxes/' + session.user.id + '/access'),
   ])
   overview.value = ov
   domains.value = domainData.items
   mailboxes.value = boxData.items
+  ownGrants.value = access.mailbox_ids
   aliases.value = aliasData.items
   queue.value = queueData.items
   if (!box.value.domain_id && domains.value[0]) box.value.domain_id = domains.value[0].id
   if (!adminForm.value.domain_id && domains.value[0]) adminForm.value.domain_id = domains.value[0].id
   if (!alias.value.domain_id && domains.value[0]) alias.value.domain_id = domains.value[0].id
+}
+
+function selectTab(key) {
+  managedBox.value = null
+  tab.value = key
+  error.value = ''
+  message.value = ''
+}
+
+function manageMailbox(item) {
+  error.value = ''
+  message.value = ''
+  managedBox.value = item
+}
+
+function onGrantsSaved(id, ids) {
+  if (id === session.user.id) ownGrants.value = ids
+}
+
+const activeDomainIDs = computed(() => new Set(domains.value.filter((item) => item.active).map((item) => item.id)))
+const boxesByEmail = computed(() => new Map(mailboxes.value.map((item) => [item.email, item])))
+
+function canOpen(item) {
+  return item.active && activeDomainIDs.value.has(item.domain_id) && (item.id === session.user.id || ownGrants.value.includes(item.id))
+}
+
+function canSendAs(item) {
+  const target = item.destinations.length === 1 && boxesByEmail.value.get(item.destinations[0])
+  return item.source !== '*' && target?.active && activeDomainIDs.value.has(target.domain_id)
+    && activeDomainIDs.value.has(item.domain_id) && !boxesByEmail.value.has(item.source + '@' + item.domain)
+}
+
+async function toggleAliasSending(item) {
+  if (updatingAlias.value) return
+  updatingAlias.value = true
+  error.value = ''
+  message.value = ''
+  const enabled = !item.send_as
+  try {
+    await api('/api/admin/aliases/' + item.id, { method: 'PATCH', body: { send_as: enabled } })
+    item.send_as = enabled
+    message.value = (enabled ? '已开启发件授权 ' : '已关闭发件授权 ') + item.source + '@' + item.domain
+  } catch (err) {
+    error.value = err.message
+  } finally {
+    updatingAlias.value = false
+  }
+}
+
+function aliasAdded(item) {
+  aliases.value.push(item)
+  error.value = ''
+  message.value = '已绑定发件别名 ' + item.source + '@' + item.domain
 }
 
 async function addDomain() {
@@ -263,7 +322,7 @@ onMounted(async () => {
         </div>
       </div>
       <nav class="console-nav">
-        <button v-for="item in nav" :key="item[0]" type="button" :class="{ active: tab === item[0] }" @click="tab = item[0]">{{ item[1] }}</button>
+        <button v-for="item in nav" :key="item[0]" type="button" :class="{ active: tab === item[0] }" @click="selectTab(item[0])">{{ item[1] }}</button>
       </nav>
       <div class="side-foot">
         <div class="who">{{ session.user?.email }}</div>
@@ -327,7 +386,10 @@ onMounted(async () => {
       </section>
     </section>
 
-    <section v-if="tab === 'boxes'">
+    <MailboxAccessPanel v-if="tab === 'boxes' && managedBox" :key="managedBox.id" :account="managedBox"
+      :mailboxes="mailboxes" :domains="domains" :aliases="aliases" :can-send-as="canSendAs" :updating-alias="updatingAlias"
+      @back="selectTab('boxes')" @grants-saved="onGrantsSaved" @toggle-alias="toggleAliasSending" @alias-added="aliasAdded" />
+    <section v-else-if="tab === 'boxes'">
       <form class="panel" @submit.prevent="addMailbox">
         <div class="form-grid">
           <select v-model="box.domain_id" required>
@@ -350,6 +412,8 @@ onMounted(async () => {
             <td>{{ quotaLabel(item) }}</td>
             <td>{{ item.active ? '启用' : '停用' }}</td>
             <td class="row">
+              <RouterLink v-if="canOpen(item)" class="btn-ghost" :to="{ path: '/mail', query: { mailbox: item.id } }">打开邮箱</RouterLink>
+              <button class="btn-ghost" type="button" @click="manageMailbox(item)">授权与发件别名</button>
               <button v-if="!item.is_admin" class="btn-ghost" type="button" @click="setAdmin(item, true)">设为管理员</button>
               <button class="btn-ghost" type="button" @click="editBox(item)">修改</button>
               <button class="btn-ghost" type="button" @click="resetPassword(item)">重置密码</button>
@@ -404,11 +468,17 @@ onMounted(async () => {
         <p class="muted">转发到外域会从这台服务器再发出去，垃圾邮件投诉会记在本机 IP 上。个人域名不建议这么做。</p>
       </form>
       <div class="table-wrap"><table>
-        <thead><tr><th>别名</th><th>转发到</th><th></th></tr></thead>
+        <thead><tr><th>别名</th><th>转发到</th><th>发件授权</th><th></th></tr></thead>
         <tbody>
           <tr v-for="item in aliases" :key="item.id">
             <td>{{ item.source === '*' ? '*@' + item.domain : item.source + '@' + item.domain }}</td>
             <td>{{ item.destinations.join(', ') }}</td>
+            <td>
+              <button v-if="item.send_as || canSendAs(item)" class="btn-ghost" type="button" :disabled="updatingAlias" @click="toggleAliasSending(item)">
+                {{ item.send_as ? '关闭发件' : '开启发件' }}
+              </button>
+              <span v-else class="muted">仅转发</span>
+            </td>
             <td><button class="btn-danger" type="button" @click="removeAlias(item)">删除</button></td>
           </tr>
         </tbody>

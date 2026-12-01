@@ -3,7 +3,7 @@ import { getToken } from './api'
 import { refreshMe, session } from './session'
 import LoginView from './views/LoginView.vue'
 import AdminLoginView from './views/AdminLoginView.vue'
-import MailView from './views/MailView.vue'
+import MailboxPickerView from './views/MailboxPickerView.vue'
 import AdminView from './views/AdminView.vue'
 import SettingsView from './views/SettingsView.vue'
 
@@ -13,7 +13,7 @@ const router = createRouter({
     { path: '/', redirect: '/mail' },
     { path: '/login', component: LoginView, meta: { public: true } },
     { path: '/admin/login', component: AdminLoginView, meta: { public: true } },
-    { path: '/mail', component: MailView },
+    { path: '/mail', component: MailboxPickerView },
     { path: '/admin', component: AdminView, meta: { admin: true } },
     { path: '/settings', component: SettingsView },
   ],

@@ -22,6 +22,7 @@ export async function api(path, options = {}) {
     method: options.method || 'GET',
     headers,
     body,
+    signal: options.signal,
   })
   const text = await response.text()
   let data = {}
@@ -38,16 +39,20 @@ export async function api(path, options = {}) {
     if (location.pathname !== loginPath) location.assign(loginPath)
     throw new Error(data.error || '登录已失效')
   }
-  if (!response.ok) throw new Error(data.error || '请求失败')
+  if (!response.ok) throw Object.assign(new Error(data.error || '请求失败'), { status: response.status })
   return data
 }
 
-export async function downloadFile(path, filename) {
+export async function downloadFile(path, filename, options = {}) {
+  const headers = new Headers(options.headers)
+  headers.set('Authorization', 'Bearer ' + getToken())
   const response = await fetch(path, {
-    headers: { Authorization: 'Bearer ' + getToken() },
+    headers,
+    signal: options.signal,
   })
-  if (!response.ok) throw new Error('下载失败')
+  if (!response.ok) throw Object.assign(new Error('下载失败'), { status: response.status })
   const blob = await response.blob()
+  options.signal?.throwIfAborted()
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
   link.href = url
@@ -56,4 +61,12 @@ export async function downloadFile(path, filename) {
   link.click()
   link.remove()
   URL.revokeObjectURL(url)
+}
+
+export function mailboxClient(id, signal) {
+  const scope = { headers: { 'X-Mailbox-ID': String(id) }, signal }
+  return {
+    request: (path, options) => api(path, { ...options, ...scope }),
+    download: (path, filename) => downloadFile(path, filename, scope),
+  }
 }

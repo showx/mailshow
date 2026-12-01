@@ -39,6 +39,8 @@ type Config struct {
 	OutboundPerHour int `yaml:"outbound_per_hour"`
 	// 未写时允许别名转到外域。设为 false 后，别名只能转到本站邮箱。
 	AllowExternalForward *bool `yaml:"allow_external_forward"`
+	// 仅信任来自本机代理且由代理覆写的 X-Real-IP。
+	TrustLoopbackProxy bool `yaml:"trust_loopback_proxy"`
 }
 
 func defaults() *Config {
@@ -126,7 +128,7 @@ func (c *Config) Validate() error {
 		c.OutboundPerHour = 0
 	}
 	if c.AdminPassword != "" && len(c.AdminPassword) < 8 {
-		return fmt.Errorf("admin_password 至少 8 位；留空则会自动生成并打印一次")
+		return fmt.Errorf("admin_password 至少 8 位；留空将在首次启动时生成密码并保存到数据目录")
 	}
 	if (c.TLSCert == "") != (c.TLSKey == "") {
 		return fmt.Errorf("tls_cert 和 tls_key 需要同时配置")

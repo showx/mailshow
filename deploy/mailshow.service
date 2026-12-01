@@ -8,6 +8,7 @@ Type=simple
 User=mailshow
 Group=mailshow
 WorkingDirectory=/var/lib/mailshow
+UMask=0077
 ExecStart=/usr/local/bin/mailshow -config /etc/mailshow/config.yaml
 Restart=on-failure
 RestartSec=3

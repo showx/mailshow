@@ -2,6 +2,8 @@
 # 相对路径相对于这个配置文件所在的目录。
 
 http_listen: "127.0.0.1:8080"
+# 仅在本机反向代理将 X-Real-IP 覆写为客户端地址时启用。
+trust_loopback_proxy: false
 # 开发机没有 25 端口权限时用 2525。Linux 正式环境改成 ":25"。
 smtp_listen: "127.0.0.1:2525"
 # 正式环境给邮件客户端使用，改成 ":587"。
@@ -20,7 +22,8 @@ tls_cert: ""
 tls_key: ""
 
 admin_email: "admin@example.com"
-# 留空则首次启动时在日志里打印一次随机密码。
+# 留空则首次启动时将随机密码保存到数据目录的 initial-admin-password 文件。
+# 用此密码登录并修改密码后，可删除该文件。
 admin_password: ""
 admin_name: "管理员"
 

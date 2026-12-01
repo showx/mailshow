@@ -15,6 +15,7 @@ import (
 	"net/smtp"
 	"net/textproto"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emersion/go-msgauth/dkim"
@@ -45,6 +46,7 @@ type Service struct {
 	store    *store.Store
 	keys     map[string]*rsa.PrivateKey
 	selector string
+	pump     sync.Mutex
 }
 
 func New(cfg *config.Config, st *store.Store, keys map[string]*rsa.PrivateKey) *Service {
@@ -60,6 +62,8 @@ func New(cfg *config.Config, st *store.Store, keys map[string]*rsa.PrivateKey) *
 
 type Input struct {
 	Submission bool
+	Actor      *store.Mailbox // Login identity for delegated web submissions.
+	DraftID    int64
 	User       *store.Mailbox
 	MailFrom   string
 	Recipients []string
@@ -69,23 +73,8 @@ type Input struct {
 }
 
 func (d *Service) CheckMailFrom(user *store.Mailbox, from string) error {
-	if user == nil {
-		return smtpErr(530, "5.7.0 authentication required", "请先登录")
-	}
-	if from == "" {
-		return smtpErr(550, "5.7.1 sender required", "发件人不能为空")
-	}
-	canonical, err := mailutil.CanonicalEmail(from)
-	if err != nil {
-		return smtpErr(501, "5.1.7 bad sender", "发件人格式不正确")
-	}
-	if !user.IsAdmin && canonical != user.Email {
-		return smtpErr(550, "5.7.1 sender rejected", "只能使用自己的邮箱地址发信")
-	}
-	if _, err := d.store.GetMailboxByEmail(canonical); err != nil {
-		return smtpErr(550, "5.7.1 sender rejected", "发件人必须是本站邮箱")
-	}
-	return nil
+	_, err := envelopeOwner(d.store.DeliveryQueries, user, from)
+	return err
 }
 
 // RejectInboundSender 拒绝在收信端口冒充本域发件人。空发件人是退信，允许通过。
@@ -93,7 +82,11 @@ func (d *Service) RejectInboundSender(from string) error {
 	if from == "" {
 		return nil
 	}
-	if d.isLocalAddress(from) {
+	local, err := isActiveLocal(d.store.DeliveryQueries, from)
+	if err != nil {
+		return err
+	}
+	if local {
 		return smtpErr(550, "5.7.1 unauthenticated local sender", "本域地址请使用提交端口发信")
 	}
 	return nil
@@ -104,22 +97,7 @@ func (d *Service) CheckRcpt(submission bool, rcpt string) error {
 	if err != nil {
 		return smtpErr(501, "5.1.3 bad address", "收件人格式不正确")
 	}
-	_, domain, _ := mailutil.Split(email)
-	dom, err := d.store.GetDomainByName(domain)
-	local := err == nil
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return err
-	}
-	if local && !dom.Active {
-		return smtpErr(550, "5.1.1 domain disabled", "域名已停用")
-	}
-	if !local && !submission {
-		return smtpErr(550, "5.7.1 relay access denied", "拒绝向非本域地址中继")
-	}
-	if !local {
-		return nil
-	}
-	_, _, err = d.expand(email, 0, map[string]bool{})
+	_, _, err = d.expand(d.store.DeliveryQueries, email, submission, 0, map[string]bool{})
 	return err
 }
 
@@ -130,13 +108,8 @@ func (d *Service) Accept(in Input) error {
 	if int64(len(in.Raw)) > d.cfg.MaxMessageBytes {
 		return smtpErr(552, "5.3.4 message too big", "邮件过大")
 	}
-	if in.Submission {
-		if err := d.CheckMailFrom(in.User, in.MailFrom); err != nil {
-			return err
-		}
-		if err := d.checkQuota(in.User.ID, int64(len(in.Raw))); err != nil {
-			return err
-		}
+	if in.Submission && in.User == nil {
+		return smtpErr(530, "5.7.0 authentication required", "请先登录")
 	}
 	recipients, err := normalizeRcpts(in.Recipients)
 	if err != nil {
@@ -145,20 +118,19 @@ func (d *Service) Accept(in Input) error {
 	if len(recipients) == 0 {
 		return smtpErr(550, "5.1.3 no recipients", "没有收件人")
 	}
-	if in.Submission {
-		if err := d.enforceRate(in.MailFrom, recipients); err != nil {
-			return err
-		}
-	}
 	raw := mailutil.EnsureCRLF(in.Raw)
+	var author string
 	if !in.Submission {
 		raw = append(receivedHeader(d.cfg.Hostname, in.Remote, in.Helo), raw...)
 	} else {
-		signed, err := d.sign(raw)
+		author, err = authorAddress(raw)
+		if err != nil {
+			return err
+		}
+		raw, err = d.sign(raw, domainOf(author))
 		if err != nil {
 			return smtpErr(451, "4.3.0 signing failed", "DKIM 签名失败")
 		}
-		raw = signed
 	}
 
 	parsed := mailutil.Parse(raw)
@@ -167,101 +139,143 @@ func (d *Service) Accept(in Input) error {
 	if !in.Submission {
 		summary, suspicious = authcheck.Summarize(raw, remoteIP(in.Remote), in.MailFrom)
 	}
-	rel, err := d.store.WriteRaw(raw)
-	if err != nil {
-		return err
-	}
-
-	seenBox := map[int64]bool{}
-	type job struct{ from, to string }
-	var jobs []job
-	delivered := 0
-	quotaFail := 0
-	resolveFail := 0
-
-	for _, rcpt := range recipients {
-		_, domain, _ := mailutil.Split(rcpt)
-		dom, err := d.store.GetDomainByName(domain)
-		local := err == nil && dom.Active
-		if !local {
-			if in.Submission {
-				jobs = append(jobs, job{from: in.MailFrom, to: rcpt})
-			}
-			continue
-		}
-		boxes, remotes, err := d.expand(rcpt, 0, map[string]bool{})
-		if err != nil {
-			resolveFail++
-			continue
-		}
-		for _, box := range boxes {
-			if seenBox[box.ID] {
-				continue
-			}
-			if err := d.checkQuota(box.ID, int64(len(raw))); err != nil {
-				quotaFail++
-				continue
-			}
-			seenBox[box.ID] = true
-			folder := "inbox"
-			read := false
-			star := false
-			if !in.Submission {
-				if blocked, err := d.store.IsBlocked(box.ID, parsed.FromAddr); err == nil && blocked {
-					folder = "spam"
-				} else if parsed.FromAddr != "" && d.isLocalAddress(parsed.FromAddr) {
-					folder = "spam"
-				} else if suspicious {
-					folder = "spam"
-				}
-				if prefs, err := d.store.GetPrefs(box.ID); err == nil {
-					rules := make([]filter.Rule, len(prefs.Rules))
-					for i, rule := range prefs.Rules {
-						rules[i] = filter.Rule{Field: rule.Field, Match: rule.Match, Value: rule.Value, Action: rule.Action}
-					}
-					folder, read, star = filter.Apply(rules, parsed.FromAddr, parsed.FromName, mailutil.Join(parsed.To), parsed.Subject, folder)
-				}
-			}
-			msg := messageFromParsed(box.ID, folder, parsed, rel, int64(len(raw)), read, "")
-			msg.Starred = star
-			msg.AuthSummary = summary
-			if _, err := d.store.AddMessage(msg); err != nil {
+	size := int64(len(raw))
+	return d.store.DeliverRaw(raw, func(tx *store.DeliveryQueries, rel string) error {
+		seenBox := map[int64]bool{}
+		seenRemote := map[string]bool{}
+		sender := in.MailFrom
+		var submittingBox *store.Mailbox
+		if in.Submission {
+			var err error
+			submittingBox, err = tx.GetMailbox(in.User.ID)
+			if err != nil {
 				return err
 			}
-			delivered++
-		}
-		for _, remote := range remotes {
-			from := in.MailFrom
-			if !d.isLocalAddress(from) {
-				from = "postmaster@" + domain
+			if in.Actor != nil {
+				allowed, err := tx.CanAccessMailbox(in.Actor.ID, submittingBox.ID)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					return smtpErr(550, "5.7.1 mailbox access revoked", "当前账号已失去此邮箱的授权")
+				}
 			}
-			jobs = append(jobs, job{from: from, to: remote})
+			owner, err := envelopeOwner(tx, submittingBox, in.MailFrom)
+			if err != nil {
+				return err
+			}
+			if _, err := senderAddress(tx, owner, author); err != nil {
+				return err
+			}
+			sender = owner.Email
+			if in.DraftID > 0 {
+				if err := tx.DiscardDraft(submittingBox.ID, in.DraftID); err != nil {
+					return err
+				}
+			}
 		}
-	}
-
-	if delivered == 0 && len(jobs) == 0 {
-		d.store.RemoveRawIfUnused(rel)
-		if quotaFail > 0 && resolveFail == 0 {
-			return smtpErr(452, "4.2.2 over quota", "邮箱容量已满")
+		localHeader := false
+		if !in.Submission {
+			var err error
+			localHeader, err = isActiveLocal(tx, parsed.FromAddr)
+			if err != nil {
+				return err
+			}
 		}
-		return smtpErr(550, "5.1.1 user unknown", "没有可投递的收件人")
-	}
-
-	if in.Submission && in.User != nil {
-		bcc := envelopeOnly(recipients, parsed.To, parsed.Cc)
-		sent := messageFromParsed(in.User.ID, "sent", parsed, rel, int64(len(raw)), true, mailutil.Join(bcc))
-		sent.AuthSummary = "本站已登录提交"
-		_, err := d.store.AddMessage(sent)
-		if err != nil {
-			slog.Warn("保存已发送副本失败", "err", err)
+		for _, rcpt := range recipients {
+			boxes, remotes, err := d.expand(tx, rcpt, in.Submission, 0, map[string]bool{})
+			if err != nil {
+				return recipientError(rcpt, err)
+			}
+			for _, box := range boxes {
+				if seenBox[box.ID] {
+					continue
+				}
+				seenBox[box.ID] = true
+				if err := checkQuota(tx, box, size); err != nil {
+					return recipientError(rcpt, err)
+				}
+				folder, read, star := "inbox", false, false
+				if !in.Submission {
+					folder, read, star, err = inboxDisposition(tx, box.ID, parsed, suspicious || localHeader)
+					if err != nil {
+						return err
+					}
+				}
+				msg := messageFromParsed(box.ID, folder, parsed, rel, size, read, "")
+				msg.Starred, msg.AuthSummary = star, summary
+				if _, err := tx.AddMessage(msg); err != nil {
+					return err
+				}
+			}
+			from := sender
+			if !in.Submission {
+				from = "postmaster@" + domainOf(rcpt)
+			}
+			for _, remote := range remotes {
+				if seenRemote[remote] {
+					continue
+				}
+				seenRemote[remote] = true
+				if err := tx.Enqueue(from, remote, rel); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	for _, job := range jobs {
-		if err := d.store.Enqueue(job.from, job.to, rel); err != nil {
+		if !in.Submission {
+			return nil
+		}
+		// The new queue rows are already visible here, as is any inbox copy sent to self.
+		if len(seenRemote) > 0 && d.cfg.OutboundPerHour > 0 {
+			count, err := tx.CountOutboundSince(sender, time.Now().Add(-time.Hour))
+			if err != nil {
+				return err
+			}
+			if count > d.cfg.OutboundPerHour {
+				return smtpErr(450, "4.7.1 rate limited", "这个小时外发的收件人太多，请稍后再试")
+			}
+		}
+		if err := checkQuota(tx, submittingBox, size); err != nil {
 			return err
 		}
+		bcc := envelopeOnly(recipients, parsed.To, parsed.Cc)
+		sent := messageFromParsed(submittingBox.ID, "sent", parsed, rel, size, true, mailutil.Join(bcc))
+		sent.AuthSummary = "本站已登录提交"
+		if in.Actor != nil {
+			sent.AuthSummary = "由 " + in.Actor.Email + " 通过邮箱授权发送"
+		}
+		_, err := tx.AddMessage(sent)
+		return err
+	})
+}
+
+func inboxDisposition(tx *store.DeliveryQueries, mailboxID int64, parsed mailutil.Parsed, suspicious bool) (string, bool, bool, error) {
+	blocked, err := tx.IsBlocked(mailboxID, parsed.FromAddr)
+	if err != nil {
+		return "", false, false, err
 	}
-	return nil
+	folder := "inbox"
+	if blocked || suspicious {
+		folder = "spam"
+	}
+	prefs, err := tx.GetPrefs(mailboxID)
+	if err != nil {
+		return "", false, false, err
+	}
+	rules := make([]filter.Rule, len(prefs.Rules))
+	for i, rule := range prefs.Rules {
+		rules[i] = filter.Rule(rule)
+	}
+	folder, read, star := filter.Apply(rules, parsed.FromAddr, parsed.FromName, mailutil.Join(parsed.To), parsed.Subject, folder)
+	return folder, read, star, nil
+}
+
+func recipientError(rcpt string, err error) error {
+	var se *SMTPError
+	if errors.As(err, &se) {
+		return smtpErr(se.Code, se.Msg, fmt.Sprintf("无法投递给 %s，%s", rcpt, se.Public))
+	}
+	return err
 }
 
 func (d *Service) Run(ctx context.Context) {
@@ -281,36 +295,86 @@ func (d *Service) Run(ctx context.Context) {
 }
 
 func (d *Service) PumpOnce(ctx context.Context) {
-	items, err := d.store.ClaimDue(20)
-	if err != nil {
-		slog.Error("读取发送队列失败", "err", err)
+	if !d.pump.TryLock() {
 		return
 	}
-	for _, item := range items {
-		err := d.sendOne(ctx, item.MailFrom, item.RcptTo, item.RawPath)
-		if err != nil {
-			slog.Info("外发失败", "to", item.RcptTo, "err", err)
-			final, markErr := d.store.MarkQueueFailed(item.ID, item.Attempts+1, err.Error(), permanentDeliveryError(err))
-			if markErr == nil && final {
-				d.bounce(item.MailFrom, item.RcptTo, err.Error(), item.RawPath)
+	defer d.pump.Unlock()
+	const workers, perDomain = 4, 2
+	done := make(chan struct{}, workers)
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	active := 0
+	for {
+		if ctx.Err() != nil {
+			for active > 0 {
+				<-done
+				active--
 			}
-			continue
+			return
 		}
-		_ = d.store.MarkQueueSent(item.ID)
+		if active < workers {
+			items, err := d.store.ClaimDue(workers-active, perDomain)
+			if err != nil {
+				slog.Error("读取发送队列失败", "err", err)
+			}
+			for _, item := range items {
+				active++
+				go func(item store.QueueItem) {
+					d.deliverItem(ctx, item)
+					done <- struct{}{}
+				}(item)
+			}
+		}
+		if active == 0 {
+			return
+		}
+		select {
+		case <-done:
+			active--
+		case <-ticker.C:
+		case <-ctx.Done():
+		}
 	}
 }
 
-func (d *Service) expand(email string, depth int, seen map[string]bool) ([]*store.Mailbox, []string, error) {
+func (d *Service) deliverItem(ctx context.Context, item store.QueueItem) {
+	err := d.sendOne(ctx, item.MailFrom, item.RcptTo, item.RawPath)
+	switch {
+	case err == nil:
+		err = d.store.MarkQueueSent(item.ID)
+	case ctx.Err() != nil:
+		err = d.store.ReleaseDelivery(item.ID)
+	default:
+		slog.Info("外发失败", "to", item.RcptTo, "err", err)
+		final, markErr := d.store.MarkQueueFailed(item.ID, item.Attempts+1, err.Error(), permanentDeliveryError(err))
+		if markErr == nil && final {
+			d.bounce(item.MailFrom, item.RcptTo, err.Error(), item.RawPath)
+		}
+		err = markErr
+	}
+	if err != nil {
+		slog.Error("更新外发队列失败", "id", item.ID, "err", err)
+	}
+}
+
+func (d *Service) expand(tx *store.DeliveryQueries, email string, submission bool, depth int, seen map[string]bool) ([]*store.Mailbox, []string, error) {
 	if depth > 5 || seen[email] {
+		return nil, nil, smtpErr(550, "5.4.6 alias loop or depth exceeded", "别名存在循环或层数过多")
+	}
+	if _, done := seen[email]; done {
 		return nil, nil, nil
 	}
 	seen[email] = true
+	defer func() { seen[email] = false }()
 	_, domain, err := mailutil.Split(email)
 	if err != nil {
 		return nil, nil, smtpErr(501, "5.1.3 bad address", "地址无效")
 	}
-	dom, err := d.store.GetDomainByName(domain)
+	dom, err := tx.GetDomainByName(domain)
 	if errors.Is(err, store.ErrNotFound) {
+		if depth == 0 && !submission {
+			return nil, nil, smtpErr(550, "5.7.1 relay access denied", "拒绝向非本域地址中继")
+		}
 		if depth > 0 && !d.cfg.ExternalForward() {
 			return nil, nil, smtpErr(550, "5.7.1 forwarding denied", "这个域名不允许把别名转到外域")
 		}
@@ -322,7 +386,7 @@ func (d *Service) expand(email string, depth int, seen map[string]bool) ([]*stor
 	if !dom.Active {
 		return nil, nil, smtpErr(550, "5.1.1 domain disabled", "域名已停用")
 	}
-	if mb, err := d.store.GetMailboxByEmail(email); err == nil {
+	if mb, err := tx.GetMailboxByEmail(email); err == nil {
 		if !mb.Active {
 			return nil, nil, smtpErr(550, "5.2.1 mailbox disabled", "邮箱已停用")
 		}
@@ -331,9 +395,9 @@ func (d *Service) expand(email string, depth int, seen map[string]bool) ([]*stor
 		return nil, nil, err
 	}
 	local, _, _ := mailutil.Split(email)
-	alias, err := d.store.FindAlias(dom.ID, local)
+	alias, err := tx.FindAlias(dom.ID, local)
 	if errors.Is(err, store.ErrNotFound) {
-		alias, err = d.store.FindAlias(dom.ID, "*")
+		alias, err = tx.FindAlias(dom.ID, "*")
 	}
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, nil, smtpErr(550, "5.1.1 user unknown", "用户不存在")
@@ -344,57 +408,17 @@ func (d *Service) expand(email string, depth int, seen map[string]bool) ([]*stor
 	var boxes []*store.Mailbox
 	var remote []string
 	for _, dest := range alias.Destinations {
-		nextBoxes, nextRemote, err := d.expand(dest, depth+1, seen)
+		nextBoxes, nextRemote, err := d.expand(tx, dest, submission, depth+1, seen)
 		if err != nil {
 			return nil, nil, err
 		}
 		boxes = append(boxes, nextBoxes...)
 		remote = append(remote, nextRemote...)
 	}
-	if len(boxes)+len(remote) == 0 {
+	if len(alias.Destinations) == 0 {
 		return nil, nil, smtpErr(550, "5.1.1 user unknown", "用户不存在")
 	}
 	return boxes, remote, nil
-}
-
-func (d *Service) enforceRate(from string, recipients []string) error {
-	if d.cfg.OutboundPerHour <= 0 {
-		return nil
-	}
-	n := d.externalCount(recipients)
-	if n == 0 {
-		return nil
-	}
-	canonical, err := mailutil.CanonicalEmail(from)
-	if err != nil {
-		return nil
-	}
-	used, err := d.store.CountOutboundSince(canonical, time.Now().Add(-time.Hour))
-	if err != nil {
-		return err
-	}
-	if used+n > d.cfg.OutboundPerHour {
-		return smtpErr(450, "4.7.1 rate limited", "这个小时外发的收件人太多，请稍后再试")
-	}
-	return nil
-}
-
-func (d *Service) externalCount(recipients []string) int {
-	seen := map[string]struct{}{}
-	for _, rcpt := range recipients {
-		if !d.isLocalAddress(rcpt) {
-			seen[rcpt] = struct{}{}
-			continue
-		}
-		_, remote, err := d.expand(rcpt, 0, map[string]bool{})
-		if err != nil {
-			continue
-		}
-		for _, item := range remote {
-			seen[item] = struct{}{}
-		}
-	}
-	return len(seen)
 }
 
 func (d *Service) bounce(from, rcpt, reason, rawPath string) {
@@ -420,18 +444,23 @@ func (d *Service) bounce(from, rcpt, reason, rawPath string) {
 		slog.Warn("生成退信失败", "err", err)
 		return
 	}
-	if err := d.checkQuota(mb.ID, int64(len(raw))); err != nil {
-		slog.Warn("退信因容量未投递", "mailbox", mb.Email)
-		return
-	}
-	rel, err := d.store.WriteRaw(raw)
-	if err != nil {
-		slog.Warn("保存退信失败", "err", err)
-		return
-	}
 	parsed := mailutil.Parse(raw)
-	if _, err := d.store.AddMessage(messageFromParsed(mb.ID, "inbox", parsed, rel, int64(len(raw)), false, "")); err != nil {
-		d.store.RemoveRawIfUnused(rel)
+	err = d.store.DeliverRaw(raw, func(tx *store.DeliveryQueries, rel string) error {
+		msg := messageFromParsed(mb.ID, "inbox", parsed, rel, int64(len(raw)), false, "")
+		current, err := tx.GetMailbox(mb.ID)
+		if err != nil {
+			return err
+		}
+		if !current.Active {
+			return smtpErr(550, "5.2.1 mailbox disabled", "邮箱已停用")
+		}
+		if err := checkQuota(tx, current, msg.Size); err != nil {
+			return err
+		}
+		_, err = tx.AddMessage(msg)
+		return err
+	})
+	if err != nil {
 		slog.Warn("投递退信失败", "err", err)
 	}
 }
@@ -452,46 +481,46 @@ func isAutoSubmitted(raw []byte) bool {
 	return bytes.Contains(bytes.ToLower(head), []byte("auto-submitted:"))
 }
 
-func (d *Service) checkQuota(id int64, add int64) error {
-	mb, err := d.store.GetMailbox(id)
-	if err != nil {
-		return err
-	}
+func checkQuota(tx *store.DeliveryQueries, mb *store.Mailbox, add int64) error {
 	if mb.QuotaBytes <= 0 {
 		return nil
 	}
-	used, err := d.store.Usage(id)
+	used, err := tx.Usage(mb.ID)
 	if err != nil {
 		return err
 	}
-	if used+add > mb.QuotaBytes {
+	if add > mb.QuotaBytes-used {
 		return smtpErr(452, "4.2.2 over quota", "邮箱容量已满")
 	}
 	return nil
 }
 
-func (d *Service) isLocalAddress(email string) bool {
-	email, err := mailutil.CanonicalEmail(email)
+func isActiveLocal(db *store.DeliveryQueries, email string) (bool, error) {
+	_, domain, err := mailutil.Split(email)
 	if err != nil {
-		return false
+		return false, nil
 	}
-	_, domain, _ := mailutil.Split(email)
-	dom, err := d.store.GetDomainByName(domain)
-	return err == nil && dom.Active
+	dom, err := db.GetDomainByName(domain)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return dom.Active, nil
 }
 
-func (d *Service) sign(raw []byte) ([]byte, error) {
+func (d *Service) sign(raw []byte, domain string) ([]byte, error) {
 	if len(d.keys) == 0 {
 		return raw, nil
 	}
-	parsed := mailutil.Parse(raw)
-	key := d.keys[domainOf(parsed.FromAddr)]
+	key := d.keys[domain]
 	if key == nil {
 		return raw, nil
 	}
 	var buf bytes.Buffer
 	err := dkim.Sign(&buf, bytes.NewReader(raw), &dkim.SignOptions{
-		Domain:                 domainOf(parsed.FromAddr),
+		Domain:                 domain,
 		Selector:               d.selector,
 		Signer:                 key,
 		Hash:                   crypto.SHA256,
@@ -523,24 +552,10 @@ func (d *Service) sendMX(ctx context.Context, from, to string, raw []byte) error
 	}
 	lookupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	mxs, err := net.DefaultResolver.LookupMX(lookupCtx, domain)
-	hosts := make([]string, 0, 3)
-	if err != nil || len(mxs) == 0 {
-		hosts = append(hosts, domain)
-	} else {
-		for _, mx := range mxs {
-			host := strings.TrimSuffix(mx.Host, ".")
-			if host == "" || host == "." {
-				continue
-			}
-			hosts = append(hosts, host)
-			if len(hosts) == 3 {
-				break
-			}
-		}
-	}
-	if len(hosts) == 0 {
-		hosts = append(hosts, domain)
+	mxs, lookupErr := net.DefaultResolver.LookupMX(lookupCtx, domain)
+	hosts, err := mxHosts(domain, mxs, lookupErr)
+	if err != nil {
+		return err
 	}
 	var last error
 	for _, host := range hosts {
@@ -550,10 +565,34 @@ func (d *Service) sendMX(ctx context.Context, from, to string, raw []byte) error
 		}
 		last = err
 	}
-	if last == nil {
-		last = errors.New("没有可用的 MX")
-	}
 	return last
+}
+
+func mxHosts(domain string, mxs []*net.MX, lookupErr error) ([]string, error) {
+	if len(mxs) == 0 {
+		// Go reports an absent MX record as either an empty list or IsNotFound.
+		var dnsErr *net.DNSError
+		if lookupErr != nil && !(errors.As(lookupErr, &dnsErr) && dnsErr.IsNotFound) {
+			return nil, lookupErr
+		}
+		return []string{domain}, nil
+	}
+	if len(mxs) == 1 && mxs[0].Pref == 0 && mxs[0].Host == "." {
+		return nil, &textproto.Error{Code: 556, Msg: "5.1.10 " + domain + " does not accept mail (null MX)"}
+	}
+	var hosts []string
+	for _, mx := range mxs {
+		if host := strings.TrimSuffix(mx.Host, "."); host != "" {
+			hosts = append(hosts, host)
+		}
+		if len(hosts) == 3 {
+			break
+		}
+	}
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("%s 没有可用的 MX", domain)
+	}
+	return hosts, nil
 }
 
 func (d *Service) dialAndSend(ctx context.Context, host, port string, relay bool, from, to string, raw []byte) error {
@@ -563,7 +602,8 @@ func (d *Service) dialAndSend(ctx context.Context, host, port string, relay bool
 	var err error
 	tlsConfig := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	if relay && d.cfg.RelayImplicitTLS {
-		conn, err = tls.DialWithDialer(dialer, "tcp", addr, tlsConfig)
+		tlsDialer := tls.Dialer{NetDialer: dialer, Config: tlsConfig}
+		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
 	} else {
 		conn, err = dialer.DialContext(ctx, "tcp", addr)
 	}
@@ -571,6 +611,8 @@ func (d *Service) dialAndSend(ctx context.Context, host, port string, relay bool
 		return err
 	}
 	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancel()
 	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
@@ -619,7 +661,10 @@ func (d *Service) dialAndSend(ctx context.Context, host, port string, relay bool
 	if err := w.Close(); err != nil {
 		return err
 	}
-	return client.Quit()
+	// The peer has acknowledged DATA. A later QUIT error must not retry delivery.
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = client.Quit()
+	return nil
 }
 
 func messageFromParsed(mailboxID int64, folder string, parsed mailutil.Parsed, rel string, size int64, read bool, bcc string) store.NewMessage {
@@ -642,6 +687,7 @@ func messageFromParsed(mailboxID int64, folder string, parsed mailutil.Parsed, r
 		RawPath:     rel,
 		MessageID:   parsed.MessageID,
 		InReplyTo:   parsed.InReplyTo,
+		References:  parsed.References,
 		Read:        read,
 		Size:        size,
 		Truncated:   parsed.Truncated,

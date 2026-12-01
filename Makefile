@@ -8,6 +8,7 @@ build: web
 
 test:
 	go test ./...
+	npm --prefix web test
 
 run:
 	go run ./cmd/mailshow -config config.yaml
