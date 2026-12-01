@@ -1,6 +1,6 @@
 <script setup>
 import { ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { RouterLink, useRouter } from 'vue-router'
 import { api, setToken } from '../api'
 import { session } from '../session'
 
@@ -30,25 +30,32 @@ async function submit() {
 </script>
 
 <template>
-  <div class="login-page">
-    <section class="login-hero">
+  <div class="gate">
+    <section class="gate-brand">
       <div>
-        <div class="mark">邮</div>
-        <h1>把自己的域名，收成一封信。</h1>
-        <p>Mailshow 跑在你的 Linux 服务器上。它接收发往你域名的邮件，也从网页把信送出去。账号、信件和队列都先放在本机 SQLite 里。</p>
+        <div class="logo">M</div>
+        <h1>自己的域名，自己的邮局。</h1>
+        <p>Mailshow 跑在你的服务器上。收信、发信、账号和队列都留在本机，不经过别人的邮箱服务。</p>
+        <div class="gate-points">
+          <span>网页收发，支持附件、草稿和分拣</span>
+          <span>SPF 与 DKIM 核对后写入每封信</span>
+          <span>管理控制台与邮箱登录分开</span>
+        </div>
       </div>
-      <p>收信端口 25 · 提交端口 587 · 网页邮局</p>
+      <p>收信端口 25 · 提交端口 587</p>
     </section>
-    <section class="login-panel">
+    <section class="gate-panel">
       <form class="card" @submit.prevent="submit">
-        <h2>登录邮箱</h2>
-        <p class="muted">使用管理员或普通邮箱账号。</p>
+        <p class="eyebrow">邮箱</p>
+        <h2>登录</h2>
+        <p class="muted">使用分配给你的邮箱账号。</p>
         <label for="email">邮箱</label>
         <input id="email" v-model="email" autocomplete="username" required />
         <label for="password">密码</label>
         <input id="password" v-model="password" type="password" autocomplete="current-password" required />
         <p class="error">{{ error }}</p>
-        <button class="btn" type="submit" :disabled="pending">{{ pending ? '正在登录…' : '进入邮局' }}</button>
+        <button class="btn" type="submit" :disabled="pending">{{ pending ? '正在登录…' : '进入邮箱' }}</button>
+        <p class="fine">管理员请使用 <RouterLink to="/admin/login">控制台登录</RouterLink>。普通邮箱不能进入后台。</p>
       </form>
     </section>
   </div>

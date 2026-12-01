@@ -58,6 +58,14 @@ type Compose struct {
 	Text       string
 	InReplyTo  string
 	References string
+	Files      []File
+}
+
+// File 是发信时附上的文件。
+type File struct {
+	Filename    string
+	ContentType string
+	Data        []byte
 }
 
 func Parse(raw []byte) Parsed {
@@ -274,12 +282,103 @@ func Build(hostname string, m Compose) ([]byte, error) {
 		fmt.Fprintf(&b, "References: %s\r\n", refs)
 	}
 	fmt.Fprintf(&b, "MIME-Version: 1.0\r\n")
-	fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n", boundary)
+	files := cleanFiles(m.Files)
+	if len(files) == 0 {
+		fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n", boundary)
+		b.WriteString("\r\n")
+		writePart(&b, boundary, "text/plain", text)
+		writePart(&b, boundary, "text/html", htmlBody)
+		fmt.Fprintf(&b, "--%s--\r\n", boundary)
+		return []byte(b.String()), nil
+	}
+	mixed := "mailshow_mix_" + randomHex(12)
+	fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=\"%s\"\r\n", mixed)
 	b.WriteString("\r\n")
+	fmt.Fprintf(&b, "--%s\r\n", mixed)
+	fmt.Fprintf(&b, "Content-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n", boundary)
 	writePart(&b, boundary, "text/plain", text)
 	writePart(&b, boundary, "text/html", htmlBody)
 	fmt.Fprintf(&b, "--%s--\r\n", boundary)
+	for _, file := range files {
+		fmt.Fprintf(&b, "--%s\r\n", mixed)
+		fmt.Fprintf(&b, "Content-Type: %s\r\n", file.ContentType)
+		fmt.Fprintf(&b, "Content-Disposition: attachment; filename=\"%s\"\r\n", headerFilename(file.Filename))
+		b.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
+		b.WriteString(wrap76(base64.StdEncoding.EncodeToString(file.Data)))
+		b.WriteString("\r\n")
+	}
+	fmt.Fprintf(&b, "--%s--\r\n", mixed)
 	return []byte(b.String()), nil
+}
+
+// BuildBounce 生成一封交给本站发件人的退信。
+func BuildBounce(hostname, to, failedRcpt, reason, originalSubject string) ([]byte, error) {
+	to, err := CanonicalEmail(to)
+	if err != nil {
+		return nil, fmt.Errorf("退信收件人无效")
+	}
+	if strings.TrimSpace(hostname) == "" {
+		hostname = "localhost"
+	}
+	reason = oneLine(reason)
+	if reason == "" {
+		reason = "对方服务器拒绝接收"
+	}
+	failedRcpt = oneLine(failedRcpt)
+	originalSubject = oneLine(originalSubject)
+	body := "这封邮件没能送到收件人，已经停止重试。\n\n收件人：" + failedRcpt + "\n原因：" + reason + "\n"
+	if originalSubject != "" {
+		body += "原主题：" + originalSubject + "\n"
+	}
+	body += "\n这是系统自动退信，请不要回复。"
+	var b strings.Builder
+	fmt.Fprintf(&b, "Date: %s\r\n", time.Now().Format(time.RFC1123Z))
+	fmt.Fprintf(&b, "From: Mailer-Daemon@%s\r\n", hostname)
+	fmt.Fprintf(&b, "To: %s\r\n", to)
+	fmt.Fprintf(&b, "Subject: %s\r\n", encodeWord("退信："+failedRcpt))
+	fmt.Fprintf(&b, "Message-ID: <%d.%s@%s>\r\n", time.Now().UnixNano(), randomHex(6), hostname)
+	b.WriteString("Auto-Submitted: auto-replied\r\n")
+	b.WriteString("MIME-Version: 1.0\r\n")
+	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
+	b.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
+	b.WriteString(wrap76(base64.StdEncoding.EncodeToString([]byte(body))))
+	b.WriteString("\r\n")
+	return []byte(b.String()), nil
+}
+
+func cleanFiles(files []File) []File {
+	out := make([]File, 0, len(files))
+	for _, file := range files {
+		if len(file.Data) == 0 {
+			continue
+		}
+		name := cleanFilename(file.Filename)
+		if name == "" {
+			name = "attachment"
+		}
+		ctype := strings.TrimSpace(file.ContentType)
+		if i := strings.IndexAny(ctype, ";\r\n"); i >= 0 {
+			ctype = strings.TrimSpace(ctype[:i])
+		}
+		if ctype == "" || strings.Contains(ctype, " ") {
+			ctype = "application/octet-stream"
+		}
+		file.Filename = name
+		file.ContentType = ctype
+		out = append(out, file)
+	}
+	return out
+}
+
+func headerFilename(name string) string {
+	name = strings.ReplaceAll(name, "\"", "")
+	name = strings.ReplaceAll(name, "\\", "")
+	for _, r := range name {
+		if r < 32 || r > 126 {
+			return encodeWord(name)
+		}
+	}
+	return name
 }
 
 // Recipients 返回信封收件人，包含密送。

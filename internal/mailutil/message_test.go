@@ -42,6 +42,37 @@ func TestBuildAndParseRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBuildAttachmentRoundTrip(t *testing.T) {
+	raw, err := Build("mail.example.com", Compose{
+		FromAddr: "admin@example.com",
+		To:       []string{"user@example.com"},
+		Subject:  "带附件",
+		Text:     "见附件",
+		Files: []File{{
+			Filename:    "note.txt",
+			ContentType: "text/plain",
+			Data:        []byte("附件内容"),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed := Parse(raw)
+	if !strings.Contains(parsed.Text, "见附件") {
+		t.Fatalf("正文丢失: %q", parsed.Text)
+	}
+	if len(parsed.Attachments) != 1 || parsed.Attachments[0].Filename != "note.txt" {
+		t.Fatalf("附件 = %#v", parsed.Attachments)
+	}
+	_, data, err := ExtractAttachment(raw, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "附件内容" {
+		t.Fatalf("附件内容 = %q", data)
+	}
+}
+
 func TestSanitizeHTML(t *testing.T) {
 	out := SanitizeHTML(`<p>你好</p><script>alert(1)</script><a href="javascript:alert(1)">点</a><a href="https://example.com">站</a>`)
 	if strings.Contains(strings.ToLower(out), "script") || strings.Contains(strings.ToLower(out), "javascript:") {

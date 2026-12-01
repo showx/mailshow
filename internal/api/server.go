@@ -61,11 +61,19 @@ func New(cfg *config.Config, st *store.Store, del *deliver.Service, au *auth.Ser
 		{"GET", "/api/folders", true, false, s.folders},
 		{"GET", "/api/messages", true, false, s.listMessages},
 		{"POST", "/api/messages/read-all", true, false, s.readAll},
+		{"POST", "/api/messages/bulk", true, false, s.bulkMessages},
+		{"GET", "/api/contacts", true, false, s.contacts},
+		{"GET", "/api/preferences", true, false, s.getPrefs},
+		{"PUT", "/api/preferences", true, false, s.savePrefs},
 		{"POST", "/api/send", true, false, s.send},
 		{"POST", "/api/drafts", true, false, s.saveDraft},
 		{"PUT", "/api/drafts/{id}", true, false, s.saveDraft},
 		{"POST", "/api/drafts/{id}/send", true, false, s.sendDraft},
 		{"GET", "/api/messages/{id}", true, false, s.getMessage},
+		{"POST", "/api/messages/{id}/read", true, false, s.setRead},
+		{"GET", "/api/blocks", true, false, s.listBlocks},
+		{"POST", "/api/blocks", true, false, s.addBlock},
+		{"DELETE", "/api/blocks", true, false, s.deleteBlock},
 		{"POST", "/api/messages/{id}/star", true, false, s.star},
 		{"POST", "/api/messages/{id}/move", true, false, s.move},
 		{"DELETE", "/api/messages/{id}", true, false, s.deleteMessage},
@@ -87,6 +95,7 @@ func New(cfg *config.Config, st *store.Store, del *deliver.Service, au *auth.Ser
 		{"DELETE", "/api/admin/aliases/{id}", true, true, s.deleteAlias},
 		{"GET", "/api/admin/queue", true, true, s.queue},
 		{"POST", "/api/admin/queue/{id}/retry", true, true, s.retryQueue},
+		{"DELETE", "/api/admin/queue/{id}", true, true, s.deleteQueue},
 	}
 	return s
 }
@@ -252,7 +261,18 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	return readJSONLimit(w, r, dst, 2<<20)
+}
+
+func (s *Server) readJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	return readJSONLimit(w, r, dst, limit)
+}
+
+func readJSONLimit(w http.ResponseWriter, r *http.Request, dst any, limit int64) error {
+	if limit <= 0 {
+		limit = 2 << 20
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		return fmtBadJSON(err)

@@ -34,7 +34,8 @@ export async function api(path, options = {}) {
   }
   if (response.status === 401 && !path.startsWith('/api/login')) {
     setToken('')
-    if (!location.pathname.startsWith('/login')) location.assign('/login')
+    const loginPath = location.pathname.startsWith('/admin') ? '/admin/login' : '/login'
+    if (location.pathname !== loginPath) location.assign(loginPath)
     throw new Error(data.error || '登录已失效')
   }
   if (!response.ok) throw new Error(data.error || '请求失败')

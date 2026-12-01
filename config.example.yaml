@@ -37,3 +37,8 @@ dkim_selector: mail
 dkim_keys: {}
 # dkim_keys:
 #   example.com: "./secrets/example.com.pem"
+
+# 每个邮箱每小时最多外发多少个外域收件人。0 表示不限制。
+outbound_per_hour: 100
+# 设为 false 后，别名只能转到本站邮箱，不能再转发到 Gmail 这类外域。
+allow_external_forward: true

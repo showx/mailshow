@@ -35,6 +35,10 @@ type Config struct {
 	RelayImplicitTLS  bool              `yaml:"relay_implicit_tls"`
 	DKIMSelector      string            `yaml:"dkim_selector"`
 	DKIMKeys          map[string]string `yaml:"dkim_keys"`
+	// 每个邮箱每小时最多外发的收件人数。0 表示不限制。
+	OutboundPerHour int `yaml:"outbound_per_hour"`
+	// 未写时允许别名转到外域。设为 false 后，别名只能转到本站邮箱。
+	AllowExternalForward *bool `yaml:"allow_external_forward"`
 }
 
 func defaults() *Config {
@@ -51,6 +55,7 @@ func defaults() *Config {
 		AdminName:         "管理员",
 		RelayPort:         587,
 		DKIMSelector:      "mail",
+		OutboundPerHour:   100,
 	}
 }
 
@@ -117,6 +122,9 @@ func (c *Config) Validate() error {
 	if !mailutil.ValidDomain(c.Hostname) {
 		return fmt.Errorf("hostname 必须是合法主机名，当前为 %q", c.Hostname)
 	}
+	if c.OutboundPerHour < 0 {
+		c.OutboundPerHour = 0
+	}
 	if c.AdminPassword != "" && len(c.AdminPassword) < 8 {
 		return fmt.Errorf("admin_password 至少 8 位；留空则会自动生成并打印一次")
 	}
@@ -124,6 +132,14 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("tls_cert 和 tls_key 需要同时配置")
 	}
 	return nil
+}
+
+// ExternalForward 表示别名能否转到外域。配置里没写这一项时允许。
+func (c *Config) ExternalForward() bool {
+	if c.AllowExternalForward == nil {
+		return true
+	}
+	return *c.AllowExternalForward
 }
 
 // RelaySTARTTLS 表示连接中继后是否必须升级到 TLS。

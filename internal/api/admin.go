@@ -29,6 +29,8 @@ func (s *Server) overview(w http.ResponseWriter, _ *http.Request, _ *store.Mailb
 		"relay_host":        s.cfg.RelayHost,
 		"dkim_domains":      domains,
 		"dkim_selector":     s.selector,
+		"outbound_per_hour": s.cfg.OutboundPerHour,
+		"external_forward":  s.cfg.ExternalForward(),
 	})
 }
 
@@ -274,6 +276,19 @@ func (s *Server) queue(w http.ResponseWriter, _ *http.Request, _ *store.Mailbox,
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) deleteQueue(w http.ResponseWriter, _ *http.Request, _ *store.Mailbox, p map[string]string) {
+	id, err := paramID(p, "id")
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	if err := s.store.DeleteQueue(id); err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) retryQueue(w http.ResponseWriter, _ *http.Request, _ *store.Mailbox, p map[string]string) {

@@ -178,6 +178,9 @@ func (s *Server) handle(conn net.Conn) {
 					writeSMTP(writer, err)
 					continue
 				}
+			} else if err := s.Deliver.RejectInboundSender(addr); err != nil {
+				writeSMTP(writer, err)
+				continue
 			}
 			st.mailFromSeen = true
 			st.mailFrom = addr
@@ -278,6 +281,7 @@ func (s *Server) writeHello(w *bufio.Writer, verb, name string, st *session) {
 	fmt.Fprintf(w, "250-%s\r\n", s.Hostname)
 	fmt.Fprintf(w, "250-SIZE %d\r\n", s.MaxBytes)
 	fmt.Fprintf(w, "250-8BITMIME\r\n")
+	fmt.Fprintf(w, "250-PIPELINING\r\n")
 	if s.TLSConfig != nil && !st.tls {
 		fmt.Fprintf(w, "250-STARTTLS\r\n")
 	}

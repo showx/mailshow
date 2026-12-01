@@ -127,6 +127,118 @@ func TestMailFlow(t *testing.T) {
 	}
 }
 
+func TestGuards(t *testing.T) {
+	store.HashCost = bcrypt.MinCost
+	sinkAddr, _ := startRejectSink(t)
+	host, portText, _ := net.SplitHostPort(sinkAddr)
+	port, _ := strconv.Atoi(portText)
+	tlsOff := false
+	dir := t.TempDir()
+	cfg := &config.Config{
+		HTTPListen:        "127.0.0.1:0",
+		SMTPListen:        "127.0.0.1:0",
+		SubmissionListen:  "127.0.0.1:0",
+		Hostname:          "mail.example.com",
+		DataDir:           dir,
+		WebDir:            filepath.Join(dir, "missing-web"),
+		MaxMessageBytes:   5 << 20,
+		AllowInsecureAuth: true,
+		AdminEmail:        "admin@example.com",
+		AdminPassword:     "admin123456",
+		AdminName:         "管理员",
+		RelayHost:         host,
+		RelayPort:         port,
+		RelayTLS:          &tlsOff,
+		DKIMSelector:      "mail",
+		OutboundPerHour:   1,
+	}
+	application, err := app.Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = application.Close() })
+	if err := application.Inbound.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = application.Inbound.Serve() }()
+	ts := httptest.NewServer(application.Handler)
+	t.Cleanup(ts.Close)
+	admin := login(t, ts.URL, "admin@example.com", "admin123456")
+
+	rejectLocalSender(t, application.Inbound.AddrString())
+
+	apiJSON(t, ts.URL, "POST", "/api/send", admin.Token, map[string]any{
+		"to":      []string{"admin@example.com"},
+		"subject": "带附件",
+		"text":    "见附件",
+		"attachments": []map[string]string{{
+			"filename":     "note.txt",
+			"content_type": "text/plain",
+			"data":         base64.StdEncoding.EncodeToString([]byte("附件内容")),
+		}},
+	}, nil)
+	var inbox struct {
+		Items []struct {
+			ID      int64  `json:"id"`
+			Subject string `json:"subject"`
+		} `json:"items"`
+	}
+	apiJSON(t, ts.URL, "GET", "/api/messages?folder=inbox", admin.Token, nil, &inbox)
+	var attached int64
+	for _, item := range inbox.Items {
+		if item.Subject == "带附件" {
+			attached = item.ID
+		}
+	}
+	if attached == 0 {
+		t.Fatalf("没有找到带附件的信: %+v", inbox.Items)
+	}
+	_, raw := doAPI(t, ts.URL, "GET", "/api/messages/"+strconv.FormatInt(attached, 10)+"/attachments/0", admin.Token, nil)
+	if !strings.Contains(string(raw), "附件内容") {
+		t.Fatalf("附件内容不对: %q", raw)
+	}
+
+	apiJSON(t, ts.URL, "POST", "/api/blocks", admin.Token, map[string]string{"address": "spammer@remote.test"}, nil)
+	smtpSend(t, application.Inbound.AddrString(), "spammer@remote.test", []string{"admin@example.com"}, "垃圾", "请退订")
+	var spam struct {
+		Items []struct {
+			Subject string `json:"subject"`
+		} `json:"items"`
+	}
+	apiJSON(t, ts.URL, "GET", "/api/messages?folder=spam", admin.Token, nil, &spam)
+	if len(spam.Items) != 1 || spam.Items[0].Subject != "垃圾" {
+		t.Fatalf("拒收没有进垃圾邮件: %+v", spam.Items)
+	}
+
+	status := apiStatus(t, ts.URL, "POST", "/api/send", admin.Token, map[string]any{
+		"to":      []string{"gone@remote.test"},
+		"subject": "送不到",
+		"text":    "正文",
+	})
+	if status >= 300 {
+		t.Fatalf("第一封外发应进入队列，得到 %d", status)
+	}
+	application.Deliver.PumpOnce(context.Background())
+	apiJSON(t, ts.URL, "GET", "/api/messages?folder=inbox", admin.Token, nil, &inbox)
+	foundBounce := false
+	for _, item := range inbox.Items {
+		if strings.Contains(item.Subject, "退信") {
+			foundBounce = true
+		}
+	}
+	if !foundBounce {
+		t.Fatalf("永久失败后没有退信: %+v", inbox.Items)
+	}
+	status, body := doAPI(t, ts.URL, "POST", "/api/send", admin.Token, map[string]any{
+		"to":      []string{"another@remote.test"},
+		"subject": "第二封",
+		"text":    "超过限额",
+	})
+	if status < 400 || !strings.Contains(string(body), "太多") {
+		t.Fatalf("超过每小时限额应被拒绝，得到 %d %s", status, body)
+	}
+}
+
 type session struct {
 	Token string
 }
@@ -325,6 +437,70 @@ func decodeCaptured(s string) string {
 		}
 	}
 	return b.String()
+}
+
+func rejectLocalSender(t *testing.T, addr string) {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	r := bufio.NewReader(conn)
+	readCode(t, r, 220)
+	sendLine(t, conn, "EHLO client.test")
+	readCode(t, r, 250)
+	sendLine(t, conn, "MAIL FROM:<admin@example.com>")
+	code := readCode(t, r, 550)
+	if code != 550 {
+		t.Fatalf("收信端口冒充本域发件人应被拒绝，得到 %d", code)
+	}
+}
+
+func startRejectSink(t *testing.T) (string, *capture) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := &capture{}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				r := bufio.NewReader(conn)
+				w := bufio.NewWriter(conn)
+				_, _ = w.WriteString("220 sink\r\n")
+				_ = w.Flush()
+				for {
+					line, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					upper := strings.ToUpper(line)
+					switch {
+					case strings.HasPrefix(upper, "EHLO"), strings.HasPrefix(upper, "HELO"):
+						_, _ = w.WriteString("250-sink\r\n250 OK\r\n")
+					case strings.HasPrefix(upper, "RCPT"):
+						_, _ = w.WriteString("550 5.1.1 user unknown\r\n")
+					case strings.HasPrefix(upper, "QUIT"):
+						_, _ = w.WriteString("221 bye\r\n")
+						_ = w.Flush()
+						return
+					default:
+						_, _ = w.WriteString("250 ok\r\n")
+					}
+					_ = w.Flush()
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln.Addr().String(), got
 }
 
 func startSink(t *testing.T) (string, *capture) {

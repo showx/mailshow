@@ -20,3 +20,5 @@ relay_tls: true
 relay_implicit_tls: false
 dkim_selector: mail
 dkim_keys: {}
+outbound_per_hour: 100
+allow_external_forward: true
