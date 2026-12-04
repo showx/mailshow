@@ -38,11 +38,13 @@ func Open(cfg *config.Config) (*App, error) {
 	if err := os.MkdirAll(cfg.DataDir, 0700); err != nil {
 		return nil, err
 	}
-	secret, err := ensureSecret(cfg)
-	if err != nil {
-		return nil, err
+	if !cfg.DisableWeb {
+		secret, err := ensureSecret(cfg)
+		if err != nil {
+			return nil, err
+		}
+		cfg.JWTSecret = secret
 	}
-	cfg.JWTSecret = secret
 	st, err := store.Open(cfg.DataDir)
 	if err != nil {
 		return nil, err
@@ -79,7 +81,10 @@ func Open(cfg *config.Config) (*App, error) {
 	if cfg.Hostname == "localhost" {
 		slog.Warn("hostname 仍是 localhost。正式收发请改成真实邮件主机名，例如 mail.example.com")
 	}
-	handler := api.New(cfg, st, del, auth.New(secret), keys).Handler()
+	var handler http.Handler
+	if !cfg.DisableWeb {
+		handler = api.New(cfg, st, del, auth.New(cfg.JWTSecret), keys).Handler()
+	}
 	return &App{
 		Config:  cfg,
 		Store:   st,
@@ -116,21 +121,25 @@ func (a *App) Run(ctx context.Context) error {
 		_ = a.Inbound.Close()
 		return fmt.Errorf("SMTP 提交端口监听失败: %w", err)
 	}
-	webListener, err := net.Listen("tcp", a.Config.HTTPListen)
-	if err != nil {
-		_ = a.Submission.Close()
-		_ = a.Inbound.Close()
-		return fmt.Errorf("网页端口监听失败: %w", err)
-	}
-	a.httpServer = &http.Server{
-		Addr:              a.Config.HTTPListen,
-		Handler:           a.Handler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
 	errCh := make(chan error, 3)
+	httpAddr := "已关闭"
+	if !a.Config.DisableWeb {
+		webListener, err := net.Listen("tcp", a.Config.HTTPListen)
+		if err != nil {
+			_ = a.Submission.Close()
+			_ = a.Inbound.Close()
+			return fmt.Errorf("网页端口监听失败: %w", err)
+		}
+		a.httpServer = &http.Server{
+			Addr:              a.Config.HTTPListen,
+			Handler:           a.Handler,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		httpAddr = webListener.Addr().String()
+		go func() { errCh <- ignoreClosed(a.httpServer.Serve(webListener)) }()
+	}
 	go func() { errCh <- ignoreClosed(a.Inbound.Serve()) }()
 	go func() { errCh <- ignoreClosed(a.Submission.Serve()) }()
-	go func() { errCh <- ignoreClosed(a.httpServer.Serve(webListener)) }()
 	workerCtx, stopWorker := context.WithCancel(ctx)
 	workerDone := make(chan struct{})
 	go func() {
@@ -138,7 +147,7 @@ func (a *App) Run(ctx context.Context) error {
 		a.Deliver.Run(workerCtx)
 	}()
 	slog.Info("邮局已启动",
-		"http", webListener.Addr().String(),
+		"http", httpAddr,
 		"smtp", a.Inbound.AddrString(),
 		"submission", a.Submission.AddrString(),
 		"hostname", a.Config.Hostname,

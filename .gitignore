@@ -1,15 +1,35 @@
 /bin/
 /release/
+
+# Local configuration, including temporary copies made by docker/up.sh
+config.yaml
+config.yaml.*
+config.yml
+config.yml.*
+.env
+.env.*
+!.env.example
+
+# Mail, database and authentication data
 /data/
-/config.yaml
+*.eml
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+jwt.secret
+initial-admin-password
+.initial-password-*
+
+# Private keys and certificate bundles
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
 
 web/node_modules/
 web/dist/
 
 .DS_Store
 *.exe
-*.pem
-secrets/

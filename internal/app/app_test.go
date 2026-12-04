@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,6 +24,55 @@ import (
 	"mailshow/internal/config"
 	"mailshow/internal/store"
 )
+
+func TestRunWithoutWeb(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	for _, tc := range []struct {
+		name    string
+		setting string
+		noWeb   bool
+	}{
+		{"config", "disable_web: true\n", false},
+		{"flag", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.yaml")
+			yaml := tc.setting + "http_listen: " + occupied.Addr().String() +
+				"\nsmtp_listen: 127.0.0.1:0\nsubmission_listen: 127.0.0.1:0\n"
+			if err := os.WriteFile(path, []byte(yaml), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.LoadForService(path, tc.noWeb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := app.Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer service.Close()
+			if service.Handler != nil {
+				t.Fatal("关闭网页时仍创建了 HTTP 处理器")
+			}
+			if _, err := os.Stat(filepath.Join(cfg.DataDir, "jwt.secret")); !os.IsNotExist(err) {
+				t.Fatalf("关闭网页时不应生成登录密钥: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := service.Run(ctx); err != nil {
+				t.Fatalf("网页端口已被占用时邮局应能独立启动: %v", err)
+			}
+			if service.Inbound.AddrString() == cfg.SMTPListen || service.Submission.AddrString() == cfg.SubmissionListen {
+				t.Fatal("SMTP 服务没有绑定端口")
+			}
+		})
+	}
+}
 
 func TestMailFlow(t *testing.T) {
 	store.HashCost = bcrypt.MinCost

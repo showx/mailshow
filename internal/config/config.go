@@ -13,6 +13,7 @@ import (
 
 // Config 是邮局进程的全部运行参数。相对路径相对于配置文件所在目录。
 type Config struct {
+	DisableWeb        bool              `yaml:"disable_web"`
 	HTTPListen        string            `yaml:"http_listen"`
 	SMTPListen        string            `yaml:"smtp_listen"`
 	SubmissionListen  string            `yaml:"submission_listen"`
@@ -62,6 +63,10 @@ func defaults() *Config {
 }
 
 func Load(path string) (*Config, error) {
+	return LoadForService(path, false)
+}
+
+func LoadForService(path string, noWeb bool) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("读取配置失败: %w", err)
@@ -70,6 +75,7 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(b, cfg); err != nil {
 		return nil, fmt.Errorf("解析配置失败: %w", err)
 	}
+	cfg.DisableWeb = cfg.DisableWeb || noWeb
 	base, err := filepath.Abs(filepath.Dir(path))
 	if err != nil {
 		return nil, err
@@ -112,8 +118,11 @@ func (c *Config) Validate() error {
 	if c.AdminName == "" {
 		c.AdminName = "管理员"
 	}
-	if strings.TrimSpace(c.HTTPListen) == "" || strings.TrimSpace(c.SMTPListen) == "" || strings.TrimSpace(c.SubmissionListen) == "" {
-		return fmt.Errorf("http_listen、smtp_listen、submission_listen 不能为空")
+	if !c.DisableWeb && strings.TrimSpace(c.HTTPListen) == "" {
+		return fmt.Errorf("启用网页时 http_listen 不能为空")
+	}
+	if strings.TrimSpace(c.SMTPListen) == "" || strings.TrimSpace(c.SubmissionListen) == "" {
+		return fmt.Errorf("smtp_listen、submission_listen 不能为空")
 	}
 	if strings.TrimSpace(c.DataDir) == "" {
 		return fmt.Errorf("data_dir 不能为空")

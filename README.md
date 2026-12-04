@@ -2,9 +2,9 @@
 
 Mailshow 是面向个人域名和小团队的自托管邮件服务器。一个 Go 服务提供 SMTP 收发、网页邮箱和管理 API，Vue 提供操作界面，SQLite 和本地文件保存账号与邮件。服务按单机部署设计，每个数据目录供一个实例使用。
 
-成员可以用自己的账号处理多个业务邮箱，以相应的部门地址回复客户。阅读和整理邮件通过网页完成，桌面或移动邮件客户端可通过 SMTP 提交发信。当前未提供 IMAP、POP3 或附件病毒扫描。
+成员可以在网页上阅读和整理多个业务邮箱的邮件，以相应的部门地址回复客户。服务器管理员也可以在终端查看任意本地邮箱的来信。桌面或移动邮件客户端可通过 SMTP 提交发信。当前未提供 IMAP、POP3 或附件病毒扫描。
 
-[公网安装](#公网安装) · [DNS 与收发验证](#dns-与收发验证) · [Docker 部署](#docker-部署) · [团队邮箱](#团队邮箱) · [配置与投递](#配置与投递) · [日常维护](#日常维护) · [本地开发](#本地开发)
+[命令行管理](#命令行管理) · [公网安装](#公网安装) · [DNS 与收发验证](#dns-与收发验证) · [Docker 部署](#docker-部署) · [团队邮箱](#团队邮箱) · [配置与投递](#配置与投递) · [日常维护](#日常维护) · [本地开发](#本地开发)
 
 ## 功能概览
 
@@ -14,6 +14,59 @@ Mailshow 是面向个人域名和小团队的自托管邮件服务器。一个 G
 | 团队协作 | 按员工授予业务邮箱访问权，按邮箱设置发件别名。草稿和已发送邮件归属当前业务邮箱，代发记录可追溯到登录账号。 |
 | 邮局管理 | 管理多个域名、邮箱配额、管理员和转发别名，查看各域名的 DNS 配置建议，检查外发队列并手动重试。 |
 | 邮件投递 | 本域收件人直接投递，外域收件人按地址进入队列。支持直连对方 MX、使用 SMTP 中继，以及按发件域配置 DKIM 签名。 |
+
+## 命令行管理
+
+在运行 systemd 的 Linux 服务器上，可以通过 SSH 管理邮局。新装时使用 `admin@localhost`，收信和提交分别监听 `127.0.0.1:2525` 和 `127.0.0.1:1587`。本机使用无需注册域名、部署网页或申请证书。
+
+将对应架构的命令行安装包传到服务器，以下以 x86_64 为例。也可以在装有 Go 1.21+ 的服务器上直接从源码目录运行同一条安装命令。
+
+```sh
+tar -xzf mailshow-cli-linux-amd64.tar.gz
+sudo sh mailshow/deploy/install.sh --cli-only
+```
+
+安装后，在服务器终端执行下面的命令。创建邮箱时按提示输入密码，终端会隐藏输入。
+
+```sh
+ms() { sudo -u mailshow /usr/local/bin/mailshow admin -config /etc/mailshow/config.yaml "$@"; }
+ms status
+ms mailbox add -name 客服 support@localhost
+ms mailbox list
+ms alias add help@localhost support@localhost
+ms mailbox passwd support@localhost
+ms queue list
+ms help
+```
+
+`ms` 是当前 shell 的快捷函数，常用时可放入 shell 启动文件。命令直接操作配置指定的本机数据库，首次使用前需启动服务完成初始化。账号、别名和授权修改立即生效。`status` 显示邮件数量及积压情况，服务运行状态可用 `systemctl status mailshow` 查看。CLI 管理权限由服务器操作系统账号和数据目录权限控制。
+
+要直接读刚收到的邮件，把下面的 `support@localhost` 换成实际收件邮箱。管理员查看邮件时，邮箱保留原来的已读或未读状态。
+
+```sh
+ms inbox support@localhost latest       # 直接读最新一封
+ms inbox support@localhost              # 列出最近 20 封，新邮件在前
+ms inbox support@localhost 123          # 把 123 换成列表中的邮件 ID
+ms inbox -folder spam support@localhost # 查看垃圾邮件
+```
+
+查看更早的邮件可用 `ms inbox -offset 20 support@localhost`。要读垃圾邮件，在带有 `-folder spam` 的命令末尾加上 `latest` 或邮件 ID。
+
+已有邮局升级程序后，也可以直接使用 CLI。若成员还要用网页邮箱读信，请保留网页服务。若要关闭网页和 HTTP API，在服务配置里设置 `disable_web: true` 并重启，或通过安装脚本的 `--cli-only` 选项切换。手动切换时应同时关闭原来的反向代理路由。两种模式都支持 SMTP 提交发信。
+
+从安装脚本管理的公网站点切换时，脚本会关闭原网页代理路由，保留已有证书的续期入口。如果此前用了 `--defer-tls` 且首次签发尚未完成，切换会暂停等待签发的定时器。此时如需公网 SMTP 提交，请为邮件主机配置受信任的证书。自建的反向代理需自行调整。
+
+将来要接收互联网发给 `user@你的域名` 的邮件，再添加真实邮件域名，配置主机名、MX、可达的 SMTP 监听和邮件端口。邮箱地址的域名可以单独用于邮件，管理继续走 SSH。
+
+### 在开发机试用
+
+安装 Go 后，从源码根目录执行以下命令。没有 `config.yaml` 时先复制 `config.example.yaml` 为 `config.yaml`。示例中的 `example.com` 可用于本机测试。
+
+```sh
+go run ./cmd/mailshow -no-web -config config.yaml
+```
+
+在第二个终端执行 `go run ./cmd/mailshow admin -config config.yaml status` 或 `go run ./cmd/mailshow admin -h`。此方式只需 Go。
 
 ## 公网安装
 
@@ -111,7 +164,8 @@ allow_insecure_auth: false
 | `max_message_bytes` | 单封邮件大小上限，默认 `26214400` 字节（25 MiB），包含邮件头及编码后的附件。网页草稿正文另有 1,000,000 字节上限。 |
 | `outbound_per_hour` | 每个邮箱每小时允许外发的外域收件人数，默认 `100`，设为 `0` 取消限制。别名发信计入所属主邮箱。 |
 | `allow_external_forward` | 默认允许别名转发到外域。设为 `false` 可将转发目标限制为本站邮箱。 |
-| `admin_email`、`admin_password` | 初始化首个管理员。已有邮箱的实例通过网页管理账号和密码。 |
+| `admin_email`、`admin_password` | 初始化首个管理员。已有账号的密码可用 `mailshow admin mailbox passwd` 更新。 |
+| `disable_web` | 设为 `true` 时仅运行 SMTP 和投递队列。默认启用网页和 HTTP API。 |
 | `trust_loopback_proxy` | 默认关闭。仅当本机反向代理会覆写 `X-Real-IP` 时启用，让登录限流使用真实客户端 IP。 |
 
 ### 收信与提交
@@ -220,11 +274,26 @@ python deploy/package.py
 
 脚本在 `release/` 生成 Linux 的 amd64 和 arm64 压缩包。只需一种架构时可指定参数，例如 `python deploy/package.py arm64`。在具备 Go 和 Node.js 的 Debian 或 Ubuntu 服务器上，也可从源码目录运行 `sudo sh deploy/install.sh example.com` 直接构建并安装。
 
+仅构建命令行安装包时运行 `python deploy/package.py --cli-only amd64`（ARM64 使用 `arm64`），构建机只需要 Go 和 Python。将生成的 `mailshow-cli-linux-<架构>.tar.gz` 用于命令行安装。
+
+### 从构建机发布到服务器
+
+在 Linux 或 Git Bash 的构建任务中可以直接调用 [deploy/publish.sh](deploy/publish.sh)。脚本运行前后端测试、构建 amd64 发布包，通过 SSH 上传并校验 SHA-256，再调用服务器上的安装程序。构建机需有 Bash、Go、Node.js、Python 3、OpenSSH 和 `sha256sum`。在构建账号下配置 SSH 密钥和已核验的主机公钥，目标账号使用 root 或具备非交互式 sudo 权限。
+
+首次部署时，将下方的示例 IP 和域名替换为自己的服务器 IP 和域名。解析生效后，服务器上的 `mailshow-public-tls.timer` 会尝试申请正式证书。
+
+```sh
+export MAILSHOW_TARGET=root@192.0.2.10
+bash deploy/publish.sh --defer-tls 192.0.2.10 example.com mail.example.com
+```
+
+后续升级在相同的 `MAILSHOW_TARGET` 下执行 `bash deploy/publish.sh`，沿用服务器已有的配置和邮件数据。
+
 ### 源码导航
 
 | 目录 | 内容 |
 | --- | --- |
-| [cmd/mailshow](cmd/mailshow/) | 服务启动入口与 DKIM 命令 |
+| [cmd/mailshow](cmd/mailshow/) | 服务启动、本机管理与 DKIM 命令 |
 | [internal/smtpd](internal/smtpd/)、[internal/deliver](internal/deliver/) | SMTP 协议处理、本地投递与外发队列 |
 | [internal/store](internal/store/)、[internal/api](internal/api/) | SQLite 数据访问与 HTTP API |
 | [web](web/) | Vue 网页邮箱与管理后台 |

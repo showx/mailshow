@@ -1,6 +1,8 @@
 # 复制本文件为 config.yaml 后再启动。
 # 相对路径相对于这个配置文件所在的目录。
 
+# 改为 true 后只运行 SMTP 和投递队列，使用 mailshow admin 在本机管理。
+disable_web: false
 http_listen: "127.0.0.1:8080"
 # 仅在本机反向代理将 X-Real-IP 覆写为客户端地址时启用。
 trust_loopback_proxy: false

@@ -5,6 +5,7 @@ set -eu
 fail() { echo "$*" >&2; exit 1; }
 host=${1:?缺少邮件主机名}
 email=${2:?缺少管理员邮箱}
+mode=${3:-issue}
 case "$host" in .*|*.|*..*|*[!a-z0-9.-]*|'') fail "无效的主机名 $host";; esac
 [ "$(id -u)" = 0 ] || fail "配置 HTTPS 需要 root 权限。"
 
@@ -39,7 +40,7 @@ for managed in "$site" "$hook"; do
     fi
 done
 umask 077
-tmp=$(mktemp -d)
+tmp=$(mktemp -d /etc/mailshow/.public-tls-XXXXXXXXXX)
 probe=
 trap 'rm -rf "$tmp"; if [ -n "$probe" ]; then rm -f "$probe"; fi' EXIT
 trap 'exit 1' HUP INT TERM
@@ -53,14 +54,14 @@ install -d -m 0755 "$webroot" "$webroot/.well-known" "$webroot/.well-known/acme-
     if grep -q . /proc/net/if_inet6 2>/dev/null; then echo "    listen [::]:80;"; fi
     echo "    server_name $host;"
     echo "    location ^~ /.well-known/acme-challenge/ { root $webroot; }"
-    echo "    location / { return 301 https://$host\$request_uri; }"
-    echo "}"
 } > "$tmp/http"
 
 write_site() {
     cp "$tmp/http" "$tmp/site"
     if [ -s "$lineage/fullchain.pem" ] && [ -s "$lineage/privkey.pem" ]; then
         {
+            echo "    location / { return 301 https://$host\$request_uri; }"
+            echo "}"
             echo "server {"
             echo "    listen 443 ssl;"
             if grep -q . /proc/net/if_inet6 2>/dev/null; then echo "    listen [::]:443 ssl;"; fi
@@ -79,6 +80,8 @@ write_site() {
 }
 NGINX
         } >> "$tmp/site"
+    else
+        printf '%s\n' '    location / { return 503; }' '}' >> "$tmp/site"
     fi
     if [ -f "$site" ]; then cp "$site" "$tmp/previous"; fi
     install -m 0644 "$tmp/site" "$site"
@@ -102,6 +105,35 @@ until [ "$(curl -fsS --noproxy '*' --max-time 5 -H "Host: $host" "http://127.0.0
     [ "$tries" -lt 5 ] || fail "Nginx 未能提供域名验证文件，请检查 conf.d 是否已启用。"
     sleep 1
 done
+
+if [ "$mode" = --prepare ]; then
+    # Keep the temporary certificate out of nginx. The SMTP listener requires a
+    # keypair at startup. The deploy hook atomically replaces these symlinks.
+    if [ ! -s /etc/mailshow/privkey.pem ] || [ ! -s /etc/mailshow/fullchain.pem ]; then
+        bootstrap=/etc/mailshow/bootstrap-tls
+        for name in privkey.pem fullchain.pem; do
+            dest=/etc/mailshow/$name
+            if [ -e "$dest" ] || [ -L "$dest" ]; then
+                [ "$(readlink "$dest")" = "$bootstrap/$name" ] || fail "已有不完整的 SMTP 证书，请检查 $dest。"
+            fi
+        done
+        if [ ! -d "$bootstrap" ]; then
+            mkdir "$tmp/bootstrap"
+            openssl req -new -x509 -newkey rsa:2048 -nodes -days 365 \
+                -subj "/CN=$host" -addext "subjectAltName=DNS:$host" \
+                -keyout "$tmp/bootstrap/privkey.pem" -out "$tmp/bootstrap/fullchain.pem"
+            chown -R root:mailshow "$tmp/bootstrap"
+            chmod 0750 "$tmp/bootstrap"
+            chmod 0640 "$tmp/bootstrap/"*.pem
+            mv -T "$tmp/bootstrap" "$bootstrap"
+        fi
+        for name in privkey.pem fullchain.pem; do
+            [ -s "$bootstrap/$name" ] || fail "本机证书不完整，请检查 $bootstrap。"
+            [ -e "/etc/mailshow/$name" ] || ln -s "$bootstrap/$name" "/etc/mailshow/$name"
+        done
+    fi
+    exit 0
+fi
 
 echo "正在为 $host 申请或复用 Let's Encrypt 证书。"
 (umask 022; certbot certonly --webroot -w "$webroot" --cert-name "mailshow-$host" -d "$host" \

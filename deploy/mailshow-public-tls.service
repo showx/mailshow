@@ -1,0 +1,9 @@
+[Unit]
+Description=Activate Mailshow public TLS after DNS points to this host
+After=network-online.target mailshow.service
+Wants=network-online.target
+ConditionPathExists=/etc/mailshow/pending-public-tls
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/local/lib/mailshow/deferred-tls.sh

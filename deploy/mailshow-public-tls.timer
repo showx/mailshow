@@ -1,0 +1,10 @@
+[Unit]
+Description=Check DNS for Mailshow public TLS
+
+[Timer]
+OnActiveSec=1min
+OnUnitInactiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

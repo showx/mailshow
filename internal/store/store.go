@@ -185,11 +185,49 @@ func Open(dataDir string) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0700); err != nil {
 		return nil, err
 	}
+	st, err := openDatabase(dataDir, "rwc")
+	if err != nil {
+		return nil, err
+	}
+	if err := st.migrate(); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	if err := st.releaseSentFiles(); err != nil {
+		_ = st.Close()
+		return nil, err
+	}
+	return st, nil
+}
+
+const schemaVersion = 6
+
+// OpenExisting opens an initialized store for local management. Startup
+// migrations and file recovery belong to the mail service.
+func OpenExisting(dataDir string) (*Store, error) {
+	st, err := openDatabase(dataDir, "rw")
+	if err != nil {
+		return nil, fmt.Errorf("打开邮局数据库失败，请检查数据目录 %q 并确认已首次启动服务: %w", dataDir, err)
+	}
+	var version int
+	if err := st.db.QueryRow("SELECT version FROM schema_version LIMIT 1").Scan(&version); err != nil {
+		_ = st.Close()
+		return nil, fmt.Errorf("读取数据库版本失败: %w", err)
+	}
+	if version != schemaVersion {
+		_ = st.Close()
+		return nil, fmt.Errorf("数据库版本 %d 与本程序要求的 %d 不匹配，请使用与服务一致的程序并先启动服务", version, schemaVersion)
+	}
+	return st, nil
+}
+
+func openDatabase(dataDir, mode string) (*Store, error) {
 	abs, err := filepath.Abs(filepath.Join(dataDir, "mailshow.db"))
 	if err != nil {
 		return nil, err
 	}
-	dsn := "file:" + filepath.ToSlash(abs) + "?_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
+	path := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(filepath.ToSlash(abs))
+	dsn := "file:" + path + "?mode=" + mode + "&_txlock=immediate&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -201,16 +239,7 @@ func Open(dataDir string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	st := &Store{db: db, dataDir: dataDir, DeliveryQueries: &DeliveryQueries{db: db}}
-	if err := st.migrate(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := st.releaseSentFiles(); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	return st, nil
+	return &Store{db: db, dataDir: dataDir, DeliveryQueries: &DeliveryQueries{db: db}}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -289,7 +318,7 @@ func (s *Store) migrate() error {
 		}
 		version = 6
 	}
-	if version >= 6 {
+	if version >= schemaVersion {
 		res, err := tx.Exec(`UPDATE schema_version SET version=?`, version)
 		if err != nil {
 			return err
@@ -520,28 +549,43 @@ type MailboxPatch struct {
 }
 
 func (s *Store) UpdateMailbox(id int64, patch MailboxPatch) (*Mailbox, error) {
-	mb, err := s.GetMailbox(id)
+	// Hash before taking the write lock so SMTP delivery can continue meanwhile.
+	var hash []byte
+	if patch.Password != nil {
+		if len(*patch.Password) < 8 {
+			return nil, fmt.Errorf("密码至少 8 位")
+		}
+		var err error
+		hash, err = bcrypt.GenerateFromPassword([]byte(*patch.Password), HashCost)
+		if err != nil {
+			return nil, err
+		}
+	}
+	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
-	display := mb.DisplayName
-	admin := mb.IsAdmin
-	active := mb.Active
-	quota := mb.QuotaBytes
+	defer tx.Rollback()
+	q := DeliveryQueries{db: tx}
+	mb, err := q.GetMailbox(id)
+	if err != nil {
+		return nil, err
+	}
+	wasActiveAdmin := mb.IsAdmin && mb.Active
 	if patch.DisplayName != nil {
-		display = strings.TrimSpace(*patch.DisplayName)
+		mb.DisplayName = strings.TrimSpace(*patch.DisplayName)
 	}
 	if patch.IsAdmin != nil {
-		admin = *patch.IsAdmin
+		mb.IsAdmin = *patch.IsAdmin
 	}
 	if patch.Active != nil {
-		active = *patch.Active
+		mb.Active = *patch.Active
 	}
 	if patch.QuotaBytes != nil {
-		quota = *patch.QuotaBytes
+		mb.QuotaBytes = *patch.QuotaBytes
 	}
-	if mb.IsAdmin && mb.Active && (!admin || !active) {
-		others, err := s.otherActiveAdmins(id)
+	if wasActiveAdmin && (!mb.IsAdmin || !mb.Active) {
+		others, err := q.otherActiveAdmins(id)
 		if err != nil {
 			return nil, err
 		}
@@ -549,36 +593,34 @@ func (s *Store) UpdateMailbox(id int64, patch MailboxPatch) (*Mailbox, error) {
 			return nil, ErrLastAdmin
 		}
 	}
-	if patch.Password != nil {
-		if len(*patch.Password) < 8 {
-			return nil, fmt.Errorf("密码至少 8 位")
-		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(*patch.Password), HashCost)
-		if err != nil {
-			return nil, err
-		}
-		_, err = s.db.Exec(`UPDATE mailboxes SET display_name=?, is_admin=?, active=?, quota_bytes=?, password_hash=?, token_version=token_version+1 WHERE id=?`,
-			display, bint(admin), bint(active), quota, string(hash), id)
-		if err != nil {
-			return nil, err
-		}
-		return s.GetMailbox(id)
+	if hash != nil {
+		mb.PasswordHash = string(hash)
+		mb.TokenVersion++
 	}
-	_, err = s.db.Exec(`UPDATE mailboxes SET display_name=?, is_admin=?, active=?, quota_bytes=? WHERE id=?`,
-		display, bint(admin), bint(active), quota, id)
+	_, err = tx.Exec(`UPDATE mailboxes SET display_name=?, is_admin=?, active=?, quota_bytes=?, password_hash=?, token_version=? WHERE id=?`,
+		mb.DisplayName, bint(mb.IsAdmin), bint(mb.Active), mb.QuotaBytes, mb.PasswordHash, mb.TokenVersion, id)
 	if err != nil {
 		return nil, err
 	}
-	return s.GetMailbox(id)
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return mb, nil
 }
 
 func (s *Store) DeleteMailbox(id int64) error {
-	mb, err := s.GetMailbox(id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	q := DeliveryQueries{db: tx}
+	mb, err := q.GetMailbox(id)
 	if err != nil {
 		return err
 	}
 	if mb.IsAdmin && mb.Active {
-		others, err := s.otherActiveAdmins(id)
+		others, err := q.otherActiveAdmins(id)
 		if err != nil {
 			return err
 		}
@@ -586,7 +628,7 @@ func (s *Store) DeleteMailbox(id int64) error {
 			return ErrLastAdmin
 		}
 	}
-	rows, err := s.db.Query(`SELECT raw_path FROM messages WHERE mailbox_id=? AND raw_path!=''`, id)
+	rows, err := tx.Query(`SELECT DISTINCT raw_path FROM messages WHERE mailbox_id=? AND raw_path!=''`, id)
 	if err != nil {
 		return err
 	}
@@ -599,12 +641,13 @@ func (s *Store) DeleteMailbox(id int64) error {
 		}
 		paths = append(paths, p)
 	}
-	rows.Close()
-	tx, err := s.db.Begin()
-	if err != nil {
+	if err := rows.Err(); err != nil {
+		rows.Close()
 		return err
 	}
-	defer tx.Rollback()
+	if err := rows.Close(); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM messages WHERE mailbox_id=?`, id); err != nil {
 		return err
 	}
@@ -1551,7 +1594,7 @@ func (s *Store) safePath(rel string) (string, error) {
 	return abs, nil
 }
 
-func (s *Store) otherActiveAdmins(except int64) (int, error) {
+func (s *DeliveryQueries) otherActiveAdmins(except int64) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM mailboxes WHERE is_admin=1 AND active=1 AND id!=?`, except).Scan(&n)
 	return n, err
